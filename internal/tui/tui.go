@@ -924,7 +924,9 @@ func (a *app) detail(W int) []string {
 		}
 		out = append(out, sBold+it.ID+" "+it.Title+sReset)
 		field("status", it.Status)
-		field("from", strings.Join(it.Watchers, ", ")+" · "+strings.Join(it.Events, ", "))
+		if len(it.Events) > 0 {
+			field("from", strings.Join(it.Watchers, ", ")+" · "+strings.Join(it.Events, ", "))
+		}
 		field("why", it.Why)
 		field("task", it.Task)
 		field("check", it.Check)
