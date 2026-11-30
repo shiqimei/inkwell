@@ -2,28 +2,93 @@ package engine
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/shiqimei/inkwell/internal/backend"
 	"github.com/shiqimei/inkwell/internal/desk"
 )
 
-type fakeBackend struct{ started []backend.Spec }
+// fakeBackend keeps terminals in memory, with labels, so List can filter like hc does.
+type fakeBackend struct {
+	started []backend.Spec
+	terms   map[string]*fakeTerm
+	n       int
+}
+
+type fakeTerm struct {
+	backend.Terminal
+	labels map[string]string
+}
 
 func (f *fakeBackend) Start(_ context.Context, s backend.Spec) (backend.Terminal, error) {
 	f.started = append(f.started, s)
-	return backend.Terminal{Address: "t1", State: "live"}, nil
+	if f.terms == nil {
+		f.terms = map[string]*fakeTerm{}
+	}
+	f.n++
+	t := &fakeTerm{Terminal: backend.Terminal{Address: fmt.Sprintf("t%d", f.n), Name: s.Name, State: "live", Status: "working"}, labels: s.Labels}
+	f.terms[t.Address] = t
+	return t.Terminal, nil
 }
-func (f *fakeBackend) List(context.Context, map[string]string) ([]backend.Terminal, error) {
-	return []backend.Terminal{{Address: "t1", State: "live", Status: "working"}}, nil
+
+func (f *fakeBackend) List(_ context.Context, labels map[string]string) ([]backend.Terminal, error) {
+	var out []backend.Terminal
+	for _, t := range f.terms {
+		match := true
+		for k, v := range labels {
+			if t.labels[k] != v {
+				match = false
+			}
+		}
+		if match {
+			out = append(out, t.Terminal)
+		}
+	}
+	return out, nil
 }
-func (f *fakeBackend) Screen(context.Context, string, int) (string, error) { return "", nil }
-func (f *fakeBackend) Attach(string) error                                 { return nil }
+
+func (f *fakeBackend) Screen(context.Context, string, int) (string, error) {
+	return "boom: token expired", nil
+}
+func (f *fakeBackend) Attach(string) error { return nil }
+
+func (f *fakeBackend) Kill(_ context.Context, addr string) error {
+	if t, ok := f.terms[addr]; ok {
+		code := 143
+		t.State, t.ExitCode = "finished", &code
+	}
+	return nil
+}
+
+func (f *fakeBackend) Remove(_ context.Context, addr string) error {
+	delete(f.terms, addr)
+	return nil
+}
+
+func (f *fakeBackend) crash(name string, code int) {
+	for _, t := range f.terms {
+		if t.Name == name && t.State == "live" {
+			t.State, t.ExitCode = "finished", &code
+		}
+	}
+}
+
+func (f *fakeBackend) live(name string) []*fakeTerm {
+	var out []*fakeTerm
+	for _, t := range f.terms {
+		if t.Name == name && t.State == "live" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
 
 // setup makes a desk whose thinker prints answer.md, ignoring the prompt.
 func setup(t *testing.T) (*Engine, *fakeBackend) {
@@ -51,34 +116,98 @@ func answer(t *testing.T, e *Engine, text string) {
 	}
 }
 
-func TestPollDedupsAndReportsFailure(t *testing.T) {
-	e, _ := setup(t)
+func TestSuperviseWatchers(t *testing.T) {
+	e, f := setup(t)
 	ctx := context.Background()
-	w := desk.Watcher{ID: "issues", Kind: desk.KindPoll, Purpose: "open issues", Spec: map[string]string{"command": "printf 'a\\nb\\n'"}}
+	w := desk.Watcher{ID: "issues", Kind: desk.KindProcess, Purpose: "open issues", Spec: map[string]string{"command": "bash watch.sh"}}
 	if err := e.D.AddWatcher(w); err != nil {
 		t.Fatal(err)
 	}
-	got, err := e.Poll(ctx, w)
-	if err != nil || len(got) != 2 {
-		t.Fatalf("first poll: %v %v", got, err)
+	supervise := func() {
+		t.Helper()
+		ws, err := e.D.Watchers()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Supervise(ctx, ws); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if got, _ := e.Poll(ctx, w); len(got) != 0 {
-		t.Fatalf("second poll repeated %v", got)
+	name := TerminalName(e.D, "issues")
+	supervise()
+	if got := f.live(name); len(got) != 1 {
+		t.Fatalf("live = %d", len(got))
 	}
-	w.Spec["command"] = "echo broken >&2; exit 3"
-	if _, err := e.Poll(ctx, w); err == nil {
-		t.Fatal("failing poll returned no error")
+	s := f.started[0]
+	argv := strings.Join(s.Argv, " ")
+	if s.Workdir != e.D.WatcherDir("issues") || !strings.Contains(argv, "INKWELL_WATCHER=issues") || !strings.HasSuffix(argv, "bash -c bash watch.sh") || s.Labels["inkwell.kind"] != "watcher" {
+		t.Fatalf("spec = %+v", s)
 	}
-	_, _ = e.Poll(ctx, w)
+	supervise()
+	if len(f.started) != 1 {
+		t.Fatal("started a second process while the first was live")
+	}
+
+	// A crash is reported as an event and restarted only after the backoff.
+	f.crash(name, 2)
+	supervise()
 	events, _ := e.D.Events()
-	if len(events) != 3 || !strings.Contains(events[2].Body, "watcher issues failed") || !strings.Contains(events[2].Body, "broken") {
+	if len(events) != 1 || !strings.Contains(events[0].Body, "watcher issues stopped (exit 2)") || !strings.Contains(events[0].Body, "token expired") {
 		t.Fatalf("events = %+v", events)
+	}
+	if len(f.live(name)) != 0 {
+		t.Fatal("restarted without waiting")
+	}
+	e.procs["issues"].nextStart = time.Now().Add(-time.Second)
+	supervise()
+	if len(f.live(name)) != 1 {
+		t.Fatal("not restarted after the backoff")
+	}
+
+	// Redefining restarts it on the new command.
+	if err := e.D.SetWatcherStatus("issues", desk.WatcherRetired); err != nil {
+		t.Fatal(err)
+	}
+	w.Spec = map[string]string{"command": "bash watch2.sh"}
+	if err := e.D.AddWatcher(w); err != nil {
+		t.Fatal(err)
+	}
+	supervise() // kills the old revision
+	supervise() // removes it and starts the new one
+	last := strings.Join(f.started[len(f.started)-1].Argv, " ")
+	if live := f.live(name); len(live) != 1 || !strings.Contains(last, "watch2.sh") {
+		t.Fatalf("after redefine: live %d, last %s", len(live), last)
+	}
+
+	// Retiring stops it.
+	if err := e.D.SetWatcherStatus("issues", desk.WatcherRetired); err != nil {
+		t.Fatal(err)
+	}
+	supervise()
+	supervise()
+	if len(f.terms) != 0 {
+		t.Fatalf("retired watcher still has terminals: %d", len(f.terms))
+	}
+}
+
+func TestEmitDedups(t *testing.T) {
+	e, _ := setup(t)
+	if err := e.D.AddWatcher(desk.Watcher{ID: "issues", Kind: desk.KindProcess, Purpose: "p", Spec: map[string]string{"command": "x"}}); err != nil {
+		t.Fatal(err)
+	}
+	lines := []desk.Signal{{Body: "#1 a"}, {Body: "#2 b"}}
+	if got, _ := e.D.EmitMany("issues", lines, 0); len(got) != 2 {
+		t.Fatalf("first = %v", got)
+	}
+	if got, _ := e.D.EmitMany("issues", append(lines, desk.Signal{Body: "#3 c"}), 0); len(got) != 1 || got[0].Body != "#3 c" {
+		t.Fatalf("second = %v", got)
 	}
 }
 
 func TestIngest(t *testing.T) {
 	e, _ := setup(t)
-	if err := e.D.AddWatcher(desk.Watcher{ID: "hook", Kind: desk.KindIngest, Purpose: "webhooks", Spec: map[string]string{"token": "s3"}}); err != nil {
+	e.D.Config.IngestToken = "s3"
+	if err := e.D.AddWatcher(desk.Watcher{ID: "hook", Kind: desk.KindProcess, Purpose: "webhooks", Spec: map[string]string{"command": "sleep infinity"}}); err != nil {
 		t.Fatal(err)
 	}
 	srv := httptest.NewServer(e.Handler())
@@ -114,6 +243,8 @@ func TestIngest(t *testing.T) {
 	}
 }
 
+const fence = "```"
+
 func TestPassFilesProposalsWatchersAndKnowledge(t *testing.T) {
 	e, _ := setup(t)
 	ctx := context.Background()
@@ -135,11 +266,14 @@ Events: `+ev.ID+`
 Task: over budget
 
 ## Watcher: create ci
-Kind: poll
-Command: gh run list
-Every: 15m
 Purpose: CI on main
 Why: we can't see CI
+Command: bash watch.sh
+File: watch.sh
+`+fence+`bash
+#!/usr/bin/env bash
+gh run list | "$INKWELL" emit "$INKWELL_WATCHER" -
+`+fence+`
 
 ## Knowledge: fact/stack
 ---
@@ -177,13 +311,21 @@ Noise: nothing else`)
 		t.Fatalf("due right after a pass = %q", got)
 	}
 
-	// Accept the watcher proposal: the watcher appears on trial.
+	// Accept the watcher proposal: its files are written and the watcher appears on trial.
 	if _, _, err := e.D.Decide(ctx, rec.Watchers[0], true, ""); err != nil {
 		t.Fatal(err)
 	}
 	ws, _ := e.D.Watchers()
-	if w := ws[len(ws)-1]; w.ID != "ci" || w.Status != desk.WatcherTrial || w.By != "agent" || w.Spec["command"] != "gh run list" {
+	if w := ws[len(ws)-1]; w.ID != "ci" || w.Status != desk.WatcherTrial || w.By != "agent" || w.Spec["command"] != "bash watch.sh" {
 		t.Fatalf("watcher = %+v", w)
+	}
+	script := filepath.Join(e.D.WatcherDir("ci"), "watch.sh")
+	data, err := os.ReadFile(script)
+	if err != nil || !strings.Contains(string(data), `emit "$INKWELL_WATCHER" -`) {
+		t.Fatalf("watcher file: %q %v", data, err)
+	}
+	if st, _ := os.Stat(script); st.Mode()&0o100 == 0 {
+		t.Fatal("a script starting with #! should be executable")
 	}
 
 	// Reject the work proposal: the next pass must digest it.
@@ -202,7 +344,7 @@ Noise: nothing else`)
 ---
 type: Taste
 title: One person is not demand
-description: `+rec.ID+` learned from P-0001
+description: learned from P-0001
 ---
 P-0001 was rejected: wait for more than one report.
 

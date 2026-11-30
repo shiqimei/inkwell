@@ -58,29 +58,51 @@ problem". Taste ends up in the watcher set and in knowledge, where the owner can
 
 ### Watcher
 
-The core of the harness: something that keeps looking at one part of the world and reports what it sees.
+The core of the harness: a process that keeps looking at one part of the world and reports what it sees. The agent
+writes it, in whatever language fits (bash, Python, Node, Go); inkwell owns no monitoring logic of its own. It only
+keeps the process running and gives it one way to report: the ingest interface.
 
 | Field | Meaning |
 | --- | --- |
-| `id` | `discord`, `ci-main`, `crash-ios`, `list-refresh-latency` |
-| `kind` | how inkwell runs it (below) |
-| `spec` | kind-specific: command, interval, endpoint secret, ... |
-| `purpose` | why it exists, in one sentence; links to its knowledge entry |
+| `id` | `discord`, `ci-main`, `crash-ios`, `list-refresh-latency` (1-22 of a-z 0-9 _ -) |
+| `command` | the shell command that starts the process, run in `watchers/<id>/` |
+| `purpose` | why it exists, in one sentence |
 | `by` | `owner` or `agent` |
-| `status` | `proposed`, `trial`, `active`, `retired` |
+| `status` | `trial`, `active`, `retired` |
 
-Kinds, each a tagged variant inkwell switches on:
+Why one kind instead of poll, stream and webhook variants: they are all "a program that looks and reports". Built-in
+variants would each need options (intervals, parsing, auth) that a ten-line script handles better, and every new
+source would wait for inkwell to grow a feature. With one kind, a new source is just a new script.
 
-- `request`: the owner's own requests (Fennec's "new request"). Built in, cannot be retired. See below.
-- `poll`: a command run on an interval; inkwell diffs its output lines, so only new or changed lines become events.
-  `gh run list`, `tail crashes.log`, a dependency audit.
-- `stream`: a long-running command whose stdout lines are events. A Discord gateway client, `kubectl logs -f`.
-- `ingest`: an HTTP endpoint (`POST /v1/ingest/<watcher>`) for webhooks and for `inkwell emit <watcher> <json>`.
-  Probes the agent adds to the code (timings, data checks, assertions) report through it.
-- `runs`: built in. Every agent run reports its start, end and result here, so inkwell sees its own work.
+**Running.** Each watcher runs in its own hc terminal (`iw-<desk>-<id>`, labeled `inkwell.kind=watcher`), so the
+owner can attach and watch it like any run. The engine starts what should run, restarts a process that exits (after
+30 s, doubling on repeated quick crashes, up to 30 min) and records how it ended as an event on that watcher, so a
+broken watcher is something the next pass sees. Redefining a watcher restarts it; retiring stops it.
 
-A watcher that needs a code change (a timing probe in the app, a benchmark in CI) is built by a normal work proposal.
-Its task says which watcher it installs, and the watcher goes live when that run succeeds.
+**Reporting.** The process gets `INKWELL` (the binary), `INKWELL_DESK`, `INKWELL_WATCHER`, `INKWELL_WATCHER_DIR` and
+`INKWELL_WORKDIR` (the project), plus `INKWELL_INGEST` when HTTP ingest is on. Then:
+
+```sh
+"$INKWELL" emit "$INKWELL_WATCHER" "CI failed on main at abc123"     # one event
+gh issue list | "$INKWELL" emit "$INKWELL_WATCHER" -                  # one event per line
+curl -d '{"key": "msg:1181", "body": "..."}' -H 'Content-Type: application/json' "$INKWELL_INGEST"
+```
+
+inkwell drops an event whose key (default: a hash of its text) it has seen from that watcher, so a loop that prints
+the same list every few minutes only reports what changed. That is the one piece of monitoring logic in the harness,
+because every watcher would otherwise rewrite it.
+
+**Writing one.** A watcher proposal carries the program in full (`File:` blocks); accepting it writes the files into
+`watchers/<id>/` and starts it on trial. The owner can also add one by hand: `inkwell watcher add -command "bash
+watch.sh" -purpose "..." <id>` after putting the files there.
+
+Built in, and never retired:
+
+- `request`: the owner's own requests (Fennec's "new request"). See below.
+- `runs`: every agent run reports its start, end and result here, so inkwell sees its own work.
+
+A watcher that needs a change to the project itself (a timing probe in the app, a benchmark in CI) is built by a
+normal work proposal; the probe reports through the same ingest interface.
 
 ### Event
 
@@ -91,7 +113,7 @@ One observation from one watcher. Append-only, stored in `events.jsonl`.
  "key": "msg:1181", "body": "list still takes 3s to update after opening", "refs": ["https://discord.com/..."]}
 ```
 
-`key` deduplicates: a poll watcher that prints the same open issue every run produces one event, and a new event
+`key` deduplicates: a watcher that prints the same open issue every few minutes produces one event, and a new event
 only when the line changes.
 
 ### Proposal
@@ -246,7 +268,7 @@ watchers ─▶ event log ─▶ triage pass ─▶ proposals ─▶ owner ─�
 ```
 cmd/inkwell/          CLI; no command opens the TUI
 internal/tui/         the TUI: raw mode through stty, key parser, views, attach; runs the engine if nobody else does
-internal/engine/      one per desk (a lock in .inkwell/): watchers, ingest server, run sync, pass triggers, applying passes
+internal/engine/      one per desk (a lock in .inkwell/): watcher processes, HTTP ingest, run sync, pass triggers, passes
 internal/pass/        the pass prompt and the parser for its answer
 internal/knowledge/   the OKF bundle: validate, write, index, owner-edit detection
 internal/desk/        watchers, events, proposals, decisions, runs, digestion records
@@ -279,7 +301,7 @@ The thinker answers in sections, split only at these headings so knowledge bodie
 ```
 ## Proposal: <title>          Events, Why, Task, Check
 ## Attach: P-0004             Events
-## Watcher: create|tune|retire <id>   Kind, Command, Every, Purpose, Why
+## Watcher: create|tune|retire <id>   Purpose, Why, Command, File: <name> + fenced code
 ## Knowledge: <id>            front matter + body
 ## Skip: P-0007 <reason>      digests a rejection without an entry
 Noise: <what was set aside>
@@ -299,16 +321,17 @@ inkwell accept <id> [note]
 inkwell reject <id> <reason>
 inkwell runs | attach <run>
 inkwell watchers                   watchers with their scoreboard
-inkwell watcher add -kind K -command C [-every D] -purpose P <id> | watcher retire <id>
+inkwell watcher add -command C -purpose P <id> | watcher retire <id>
 inkwell knowledge [id]
-inkwell events | emit [-key K] <watcher> <text>
+inkwell events | emit [-key K] <watcher> <text>|-
 ```
 
 ## Milestones
 
 1. **Runner and TUI.** Event log, request watcher, `runs` watcher, hc backend for Claude Code and Codex, the TUI.
    Useful on its own. (Done.)
-2. **Sensing.** `poll`, `stream` and `ingest` watchers; triage pass; proposals and decisions. (Done.)
+2. **Sensing.** Watchers as supervised processes, the ingest interface, triage pass, proposals and decisions.
+   (Done.)
 3. **Knowledge.** Harness-level OKF: validated writes, pushed recall, rejection digestion, owner-edit detection.
    (Done.)
 4. **Watchers by the agent.** Scoreboard, review pass, `watcher` proposals.

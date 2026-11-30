@@ -36,10 +36,12 @@ Type a request and press Enter: it is accepted at once and runs on the default a
 
 The rest happens on its own while the TUI (or `inkwell serve`) is open:
 
-- **Watchers** turn the outside world into events. The first pass looks at the project and proposes the watchers it
-  needs; you can also add one: `inkwell watcher add -kind poll -command "gh issue list --json number,title" -every 15m
-  -purpose "open issues" issues`. Kinds: `poll` (a command on an interval; only lines not seen before become events),
-  `stream` (a long-running command, one event per line), `ingest` (`POST /v1/ingest/<watcher>` when `listen` is set).
+- **Watchers** turn the outside world into events. A watcher is one process, in any language, that loops and reports
+  with `"$INKWELL" emit "$INKWELL_WATCHER" <text>` (or pipes lines into `... emit "$INKWELL_WATCHER" -`); inkwell
+  drops what it has seen, keeps the process running in hc, restarts it if it exits, and tells the next pass how it
+  ended. The first pass looks at the project and proposes the watchers it needs, code included. You can add one by
+  hand: put a script in `watchers/<id>/` and run `inkwell watcher add -command "bash watch.sh" -purpose "..." <id>`.
+  Set `listen` to also take events over HTTP (`POST /v1/ingest/<watcher>`, optional `ingestToken`).
 - **Passes** think. New events (after a quiet minute), a fresh rejection, your edit to knowledge, or a periodic review
   wake one. The thinker (`claude -p` in plan mode by default) reads the project read-only and answers with
   proposals that cite their events, events attached to existing proposals, watcher changes, and knowledge.
@@ -55,7 +57,7 @@ The rest happens on its own while the TUI (or `inkwell serve`) is open:
 | ↑ ↓, Tab, 1-5 | anywhere / list | select, switch view (Proposals, Runs, Watchers, Knowledge, Events) |
 | Esc | input | switch to list keys |
 | a / r | list, Proposals | accept / reject (asks for the reason) |
-| Enter, o | list | attach to the run; `ctrl+\` comes back |
+| Enter, o | list | attach to the run (or the watcher's process); `ctrl+\` comes back |
 | i, q | list | back to typing, quit |
 
 `inkwell.json`:

@@ -24,11 +24,17 @@ Task: something
 Events: E-0020
 
 ## Watcher: create ci-main
-Kind: poll
-Command: ` + "`gh run list --branch main --limit 20`" + `
-Every: 15m
 Purpose: Red CI on main.
 Why: We cannot see CI at all (E-0003 mentions a red build).
+Command: ` + "`bash watch.sh`" + `
+File: ` + "`watch.sh`" + `
+` + "```bash" + `
+#!/usr/bin/env bash
+while true; do
+  gh run list --branch main --limit 20 | "$INKWELL" emit "$INKWELL_WATCHER" -
+  sleep 900
+done
+` + "```" + `
 
 ## Watcher: retire discord
 Why: 0 of 6 accepted.
@@ -68,8 +74,11 @@ func TestParse(t *testing.T) {
 		t.Fatalf("watchers = %+v", r.Watchers)
 	}
 	c := r.Watchers[0].Change
-	if c.Action != "create" || c.Watcher.ID != "ci-main" || c.Watcher.Spec["command"] != "gh run list --branch main --limit 20" || c.Watcher.Spec["every"] != "15m" || c.Watcher.Kind != "poll" {
+	if c.Action != "create" || c.Watcher.ID != "ci-main" || c.Watcher.Spec["command"] != "bash watch.sh" || c.Watcher.Kind != "process" {
 		t.Fatalf("create = %+v", c)
+	}
+	if script := c.Files["watch.sh"]; !strings.HasPrefix(script, "#!/usr/bin/env bash\nwhile true; do") || !strings.HasSuffix(script, "done\n") {
+		t.Fatalf("files = %q", c.Files)
 	}
 	if r.Watchers[0].Events[0] != "E-0003" {
 		t.Fatalf("watcher events = %v", r.Watchers[0].Events)
@@ -97,7 +106,7 @@ func TestPromptHasTheEssentials(t *testing.T) {
 		ID: "pass-0002", Trigger: "3 new events", Workdir: "/w", KnowledgeDir: "/w/knowledge", MaxProposals: 3,
 		Charter:    []knowledge.Entry{{ID: "charter", Body: "For solo devs."}},
 		Taste:      []knowledge.Entry{{ID: "taste/a", Title: "No nits", Body: "Skip nits."}},
-		Watchers:   []desk.WatcherView{{Watcher: desk.Watcher{ID: "ci", Kind: "poll", Status: "active", Spec: map[string]string{"command": "gh run list"}}, Score: desk.Score{Proposals: 2, Accepted: 1, Rejected: 1}}},
+		Watchers:   []desk.WatcherView{{Watcher: desk.Watcher{ID: "ci", Kind: "process", Status: "active", Spec: map[string]string{"command": "gh run list"}}, Score: desk.Score{Proposals: 2, Accepted: 1, Rejected: 1}}},
 		Undigested: []desk.Item{{Proposal: desk.Proposal{ID: "P-0007", Title: "Fix padding"}, Note: "one person's nit"}},
 		Events:     []desk.Event{{ID: "E-0001", Watcher: "ci", Body: "main failed"}},
 	}

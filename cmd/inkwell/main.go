@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"flag"
@@ -37,11 +38,11 @@ Usage:
   inkwell pass [-d dir] [reason]           think once now and print what it did
   inkwell passes [-d dir]                  past passes
   inkwell watchers [-d dir]                watchers with their scoreboard
-  inkwell watcher add [-d dir] -kind poll -command C [-every 10m] -purpose P <id>
+  inkwell watcher add [-d dir] -command C -purpose P <id>   (C runs in watchers/<id>/)
   inkwell watcher retire [-d dir] <id>
   inkwell knowledge [-d dir] [id]          knowledge entries, or one entry
   inkwell events [-d dir]
-  inkwell emit [-d dir] [-key K] <watcher> <text>
+  inkwell emit [-d dir] [-key K] <watcher> <text>   one event; "-" reads one event per stdin line
   inkwell attach [-d dir] <run>            take over a run's terminal (ctrl+\ detaches)
 
 Runs go through herdr-core (hc). Flags go before arguments.
@@ -72,18 +73,20 @@ func run(args []string) error {
 	}
 	fs := flag.NewFlagSet("inkwell "+cmd, flag.ContinueOnError)
 	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
-	dir := fs.String("d", ".", "desk directory")
+	// A watcher's process gets INKWELL_DESK, so a bare "$INKWELL emit" finds its desk from any directory.
+	defaultDir := "."
+	if env := os.Getenv("INKWELL_DESK"); env != "" {
+		defaultDir = env
+	}
+	dir := fs.String("d", defaultDir, "desk directory (default: $INKWELL_DESK or .)")
 	agent := fs.String("agent", "", "agent to run on (default: the desk's)")
 	key := fs.String("key", "", "event key for deduplication (default: hash of the text)")
 	title := fs.String("title", "", "proposal title")
 	task := fs.String("task", "", "proposal task")
 	why := fs.String("why", "", "why it matters")
 	check := fs.String("check", "", "how we will know it worked")
-	kind := fs.String("kind", "", "watcher kind: poll, stream or ingest")
-	command := fs.String("command", "", "watcher command")
-	every := fs.String("every", "", "poll interval")
+	command := fs.String("command", "", "watcher command, run in watchers/<id>/")
 	purpose := fs.String("purpose", "", "what the watcher is for")
-	token := fs.String("token", "", "ingest watcher bearer token")
 	var events multi
 	fs.Var(&events, "event", "event the proposal cites (repeatable)")
 	showVersion := fs.Bool("version", false, "print the version")
@@ -244,13 +247,7 @@ func run(args []string) error {
 		}
 		switch rest[0] {
 		case "add":
-			spec := map[string]string{}
-			for k, v := range map[string]string{"command": *command, "every": *every, "token": *token} {
-				if v != "" {
-					spec[k] = v
-				}
-			}
-			if err := d.AddWatcher(desk.Watcher{ID: rest[1], Kind: *kind, Spec: spec, Purpose: *purpose}); err != nil {
+			if err := d.AddWatcher(desk.Watcher{ID: rest[1], Kind: desk.KindProcess, Spec: map[string]string{"command": *command}, Purpose: *purpose}); err != nil {
 				return err
 			}
 			fmt.Println("added", rest[1])
@@ -297,8 +294,35 @@ func run(args []string) error {
 			fmt.Printf("%s  %s  %-10s %s\n", e.ID, e.At, e.Watcher, strings.ReplaceAll(e.Body, "\n", " ⏎ "))
 		}
 	case "emit":
+		if len(rest) == 0 && os.Getenv("INKWELL_WATCHER") != "" {
+			rest = []string{os.Getenv("INKWELL_WATCHER"), "-"}
+		}
 		if len(rest) < 2 {
-			return fmt.Errorf("usage: inkwell emit <watcher> <text>")
+			return fmt.Errorf("usage: inkwell emit <watcher> <text>|-")
+		}
+		if len(rest) == 2 && rest[1] == "-" {
+			var signals []desk.Signal
+			sc := bufio.NewScanner(os.Stdin)
+			sc.Buffer(make([]byte, 64*1024), 1<<20)
+			for sc.Scan() {
+				if line := strings.TrimSpace(sc.Text()); line != "" {
+					signals = append(signals, desk.Signal{Body: line})
+				}
+			}
+			if err := sc.Err(); err != nil {
+				return err
+			}
+			if !d.Running(rest[0]) {
+				return fmt.Errorf("no running watcher %q", rest[0])
+			}
+			events, err := d.EmitMany(rest[0], signals, 0)
+			if err != nil {
+				return err
+			}
+			for _, e := range events {
+				fmt.Println(e.ID)
+			}
+			return nil
 		}
 		e, isNew, err := d.Emit(rest[0], *key, strings.Join(rest[1:], " "))
 		if err != nil {

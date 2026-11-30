@@ -73,11 +73,16 @@ How to work:
 - Investigate before proposing when it is cheap: read the code, the log, the issue (read-only; change nothing).
   A proposal you have not checked hands the thinking back to the owner.
 - Each work proposal says how we will know it worked (Check): which watcher would show it, and what change counts.
-- Watchers decide what you can see. Judge them by their scoreboard: a watcher whose proposals get rejected as "doesn't
-  matter" should be tuned or retired; a kind of problem you cannot see at all deserves a new watcher. A watcher is a
-  shell command that runs unattended, so every create, tune or retire is a proposal the owner approves. A poll command
-  prints one event per line; inkwell only shows lines it has not seen before, so printing the same list every time is
-  fine. Keep commands read-only and cheap.
+- Watchers decide what you can see, and you write them. A watcher is one long-running process, in any language
+  (bash, python, node, go), that keeps looking at one thing and reports events by running
+  ` + "`" + `"$INKWELL" emit "$INKWELL_WATCHER" <text>` + "`" + ` (or piping lines into ` + "`" + `"$INKWELL" emit "$INKWELL_WATCHER" -` + "`" + `, one event
+  per line). inkwell drops events it has seen before (same text, or the same -key), so a loop that prints the same
+  list every few minutes only reports what changed. It runs in its own directory ($INKWELL_WATCHER_DIR, where its
+  files are written); the project is at $INKWELL_WORKDIR. inkwell restarts it if it exits, and tells you how it
+  ended. Keep it read-only and cheap: sleep between looks.
+- Judge watchers by their scoreboard: one whose proposals get rejected as "doesn't matter" should be tuned or
+  retired; a kind of problem you cannot see at all deserves a new watcher. A watcher runs unattended, so every create,
+  tune or retire is a proposal the owner approves, with its code in full.
 - Knowledge is the project's goal, taste and memory. Write an entry when you learn something a later pass should
   know. Every rejection listed under "Rejections to digest" must become a Taste entry (or an update to one) that
   names the proposal id, or a Skip with the reason nothing needs recording. Writing an existing id replaces that entry;
@@ -94,15 +99,22 @@ Check: <which watcher shows it worked, and what change counts>
 ## Attach: P-0004
 Events: E-0020
 
-## Watcher: create <id>
-Kind: poll
-Command: <shell command, run in the project directory>
-Every: 30m
+## Watcher: create <id, 1-22 of a-z 0-9 _ ->
 Purpose: <what it watches, one sentence>
 Why: <why we need it now; cite events or the scoreboard>
+Command: bash watch.sh
+File: watch.sh
+` + "```" + `bash
+#!/usr/bin/env bash
+cd "$INKWELL_WORKDIR"
+while true; do
+  gh issue list --json number,title --jq '.[] | "#\(.number) \(.title)"' | "$INKWELL" emit "$INKWELL_WATCHER" -
+  sleep 900
+done
+` + "```" + `
 
 ## Watcher: tune <id>
-(same fields as create, the full new definition)
+(same fields as create: the full new definition and files)
 
 ## Watcher: retire <id>
 Why: <reason>
@@ -163,11 +175,7 @@ func Prompt(in Input) string {
 		s := w.Score
 		fmt.Fprintf(&b, "- %s [%s, %s, by %s]: %s", w.ID, w.Kind, w.Status, w.By, w.Purpose)
 		if cmd := w.Spec["command"]; cmd != "" {
-			fmt.Fprintf(&b, " Command: `%s`", cmd)
-			if every := w.Spec["every"]; every != "" {
-				fmt.Fprintf(&b, " every %s", every)
-			}
-			b.WriteString(".")
+			fmt.Fprintf(&b, " Command: `%s` (files in watchers/%s/).", cmd, w.ID)
 		}
 		fmt.Fprintf(&b, " Proposals %d: accepted %d, rejected %d, open %d.\n", s.Proposals, s.Accepted, s.Rejected, s.Open)
 	}
@@ -229,7 +237,8 @@ func Prompt(in Input) string {
 
 var (
 	headingRE = regexp.MustCompile(`(?i)^#{2,3}\s*(proposal|attach|watcher|knowledge|skip)\s*[:：]\s*(.*)$`)
-	fieldRE   = regexp.MustCompile(`(?i)^\s*(?:[-*]\s*)?\**(events|why|task|check|agent|kind|command|every|purpose|token)\**\s*[:：]\**\s*(.*)$`)
+	fieldRE   = regexp.MustCompile(`(?i)^\s*(?:[-*]\s*)?\**(events|why|task|check|agent|command|purpose)\**\s*[:：]\**\s*(.*)$`)
+	fileRE    = regexp.MustCompile(`(?i)^\s*(?:[-*]\s*)?\**file\**\s*[:：]\**\s*` + "`?" + `([^` + "`" + `\s]+)` + "`?" + `\s*$`)
 	eventRE   = regexp.MustCompile(`(?i)\bE-?(\d{1,6})\b`)
 	idRE      = regexp.MustCompile(`(?i)\bP-?(\d{1,6})\b`)
 	noiseRE   = regexp.MustCompile(`(?i)^\s*\**noise\**\s*[:：]\s*(.*)$`)
@@ -288,15 +297,14 @@ func Parse(answer string) Result {
 		case "watcher":
 			action, id, _ := strings.Cut(strings.TrimSpace(s.arg), " ")
 			action, id = strings.ToLower(action), strings.Trim(strings.TrimSpace(id), "`")
-			f := fields(s.lines)
-			w := desk.Watcher{ID: id, Kind: strings.ToLower(f["kind"]), Purpose: f["purpose"], Spec: map[string]string{}}
-			for _, k := range []string{"command", "every", "token"} {
-				if v := strings.Trim(f[k], "`"); v != "" {
-					w.Spec[k] = v
-				}
+			files, rest := extractFiles(s.lines)
+			f := fields(rest)
+			w := desk.Watcher{ID: id, Kind: desk.KindProcess, Purpose: f["purpose"], Spec: map[string]string{}}
+			if v := strings.Trim(f["command"], "`"); v != "" {
+				w.Spec["command"] = v
 			}
 			res.Watchers = append(res.Watchers, desk.Proposal{Kind: desk.ProposalWatcher, Why: f["why"], Events: eventIDs(f["events"] + " " + f["why"]),
-				Change: &desk.WatcherChange{Action: action, Watcher: w}})
+				Change: &desk.WatcherChange{Action: action, Watcher: w, Files: files}})
 		case "knowledge":
 			text := strings.TrimSpace(strings.Join(s.lines, "\n"))
 			text = strings.TrimPrefix(text, "```markdown")
@@ -319,6 +327,43 @@ func Parse(answer string) Result {
 		}
 	}
 	return res
+}
+
+// extractFiles takes "File: name" lines, each followed by a fenced code block, out of a watcher section.
+func extractFiles(lines []string) (map[string]string, []string) {
+	files := map[string]string{}
+	var rest []string
+	for i := 0; i < len(lines); i++ {
+		m := fileRE.FindStringSubmatch(lines[i])
+		if m == nil {
+			rest = append(rest, lines[i])
+			continue
+		}
+		j := i + 1
+		for j < len(lines) && strings.TrimSpace(lines[j]) == "" {
+			j++
+		}
+		if j >= len(lines) || !strings.HasPrefix(strings.TrimSpace(lines[j]), "```") {
+			rest = append(rest, lines[i])
+			continue
+		}
+		fence := strings.TrimSpace(lines[j])
+		fence = fence[:len(fence)-len(strings.TrimLeft(fence, "`"))]
+		var body []string
+		k := j + 1
+		for ; k < len(lines); k++ {
+			if strings.TrimSpace(lines[k]) == fence {
+				break
+			}
+			body = append(body, lines[k])
+		}
+		files[m[1]] = strings.Join(body, "\n") + "\n"
+		i = k
+	}
+	if len(files) == 0 {
+		files = nil
+	}
+	return files, rest
 }
 
 // fields reads "Name: value" lines; a value runs on over following lines until the next field.

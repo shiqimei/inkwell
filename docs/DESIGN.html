@@ -113,7 +113,7 @@
 
   <h2>Six primitives</h2>
   <div class="grid">
-    <div class="card"><h3>Watcher</h3><p>The core. Keeps looking at one part of the world: <code>poll</code>, <code>stream</code>, <code>ingest</code>, plus built-in <code>request</code> and <code>runs</code>. Built, tuned and retired by the agent, approved by the owner.</p></div>
+    <div class="card"><h3>Watcher</h3><p>The core. One process the agent writes, in any language, that keeps looking at one thing and reports with <code>inkwell emit</code>. inkwell only keeps it running (in hc) and dedups what it reports. Plus built-in <code>request</code> and <code>runs</code>.</p></div>
     <div class="card"><h3>Event stream</h3><p>Append-only log of what watchers saw, deduplicated by key, so a list that repeats only produces events when a line changes.</p></div>
     <div class="card"><h3>Proposal</h3><p>Written from one event or several across watchers. Cites its events: no signal, no proposal. Carries a check for how to tell it worked.</p></div>
     <div class="card"><h3>Acceptance</h3><p>The only score, given only by the owner. Credited to the watchers a proposal cited, kept apart from outcome (did the fix hold).</p></div>
@@ -200,7 +200,7 @@
   <h2>Milestones</h2>
   <ol>
     <li><b>Runner and TUI:</b> event log, request and runs watchers, Claude Code and Codex through herdr-core (hc), the TUI. Done.</li>
-    <li><b>Sensing:</b> poll, stream and ingest watchers; triage pass; proposals and decisions. Done.</li>
+    <li><b>Sensing:</b> watchers as supervised processes, the ingest interface, triage pass, proposals and decisions. Done.</li>
     <li><b>Knowledge:</b> validated writes, pushed recall, rejection digestion, owner-edit detection. Done.</li>
     <li><b>Watchers by the agent:</b> scoreboard, review pass, watcher proposals.</li>
     <li><b>Closed loop:</b> checks, held and recurred, ranking and the daily budget.</li>

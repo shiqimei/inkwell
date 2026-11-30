@@ -10,23 +10,26 @@ type Event struct {
 	Refs    []string `json:"refs,omitempty"`
 }
 
-// Watcher kinds. request and runs are built in; the others come with the sensing milestone.
+// Watcher kinds. request and runs are built in. Every other watcher is a process: a program the agent wrote, in any
+// language, that inkwell keeps running and that reports events through the ingest interface (inkwell emit or HTTP).
+// inkwell owns no monitoring logic of its own.
 const (
 	KindRequest = "request"
 	KindRuns    = "runs"
-	KindPoll    = "poll"
-	KindStream  = "stream"
-	KindIngest  = "ingest"
+	KindProcess = "process"
 )
 
 // Watcher keeps looking at one part of the world and reports events.
 type Watcher struct {
-	ID      string            `json:"id"`
-	Kind    string            `json:"kind"`
+	ID   string `json:"id"`
+	Kind string `json:"kind"`
+	// Spec holds "command": the shell command that starts the process, run in the watcher's directory.
 	Spec    map[string]string `json:"spec,omitempty"`
 	Purpose string            `json:"purpose"`
 	By      string            `json:"by"`
 	Status  string            `json:"status"`
+	// Rev changes whenever the watcher is (re)defined, so the engine knows to restart its process.
+	Rev string `json:"rev,omitempty"`
 }
 
 // builtin are the watchers every desk has. They cannot be retired.
@@ -79,6 +82,8 @@ const (
 type WatcherChange struct {
 	Action  string  `json:"action"`
 	Watcher Watcher `json:"watcher"`
+	// Files are written into the watcher's directory when the change is accepted: the program itself.
+	Files map[string]string `json:"files,omitempty"`
 }
 
 // Proposal is a piece of work the owner can decide on at a glance and an agent can start on.

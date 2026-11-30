@@ -1,12 +1,10 @@
 package engine
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,12 +16,6 @@ import (
 	"github.com/shiqimei/inkwell/internal/pass"
 	"github.com/shiqimei/inkwell/internal/store"
 )
-
-func newScanner(r io.Reader, buf []byte) *bufio.Scanner {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(buf, 1<<20)
-	return sc
-}
 
 // Record is one pass in .inkwell/passes.jsonl: a "started" line, then an "ended" line with what it did.
 type Record struct {

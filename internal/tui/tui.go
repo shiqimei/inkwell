@@ -480,6 +480,10 @@ func (a *app) decide(accept bool) {
 
 // attach hands the terminal to the selected run until the owner detaches with ctrl+\.
 func (a *app) attach() {
+	if a.view == viewWatchers {
+		a.attachWatcher()
+		return
+	}
 	r := a.selectedRun()
 	if r == nil {
 		a.say(true, "Nothing to attach to: select a run, or a proposal that has one.")
@@ -751,6 +755,8 @@ func (a *app) hints() string {
 		return "a accept · r reject · enter attach · ↑↓ jk select · tab view · i type · q quit"
 	case viewRuns:
 		return "enter attach (ctrl+\\ back) · ↑↓ jk select · tab view · i type · q quit"
+	case viewWatchers:
+		return "enter attach to the watcher's process · ↑↓ jk select · tab view · i type · q quit"
 	}
 	return "↑↓ jk select · tab view · i type · q quit"
 }
@@ -952,8 +958,10 @@ func (a *app) detail(W int) []string {
 			field("purpose", w.Purpose)
 			field("by", w.By)
 			field("status", w.Status)
-			for k, v := range w.Spec {
-				field(k, v)
+			field("command", w.Spec["command"])
+			if w.Kind == desk.KindProcess {
+				field("files", home(a.d.WatcherDir(w.ID)))
+				field("process", "hc terminal "+engine.TerminalName(a.d, w.ID)+" · enter to attach")
 			}
 		}
 	case viewKnowledge:
@@ -1016,4 +1024,38 @@ func tail(p string, width int) string {
 		r = r[1:]
 	}
 	return "…" + string(r)
+}
+
+// attachWatcher puts the owner's terminal on the selected watcher's process, to see what it is doing.
+func (a *app) attachWatcher() {
+	i := a.sel[viewWatchers]
+	if i >= len(a.snap.watchers) || a.snap.watchers[i].Kind != desk.KindProcess {
+		a.say(true, "Select a watcher that runs a process.")
+		return
+	}
+	w := a.snap.watchers[i]
+	terms, err := a.d.Backend.List(context.Background(), map[string]string{"inkwell.desk": a.d.ID, "inkwell.kind": "watcher"})
+	if err != nil {
+		a.say(true, "%v", err)
+		return
+	}
+	name := engine.TerminalName(a.d, w.ID)
+	for _, t := range terms {
+		if t.Name == name && t.State == "live" {
+			a.t.suspend()
+			fmt.Fprintf(os.Stdout, "inkwell: attaching to watcher %s (%s). ctrl+\\ comes back.\r\n", w.ID, t.Address)
+			err := a.d.Backend.Attach(t.Address)
+			if rerr := a.t.resume(); rerr != nil && err == nil {
+				err = rerr
+			}
+			a.rows, a.cols = size()
+			if err != nil {
+				a.say(true, "attach %s: %v", t.Address, err)
+			} else {
+				a.say(false, "Back from watcher %s.", w.ID)
+			}
+			return
+		}
+	}
+	a.say(true, "Watcher %s has no live process right now.", w.ID)
 }

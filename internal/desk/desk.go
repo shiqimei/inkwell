@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -34,8 +35,11 @@ type Config struct {
 	Thinker []string `json:"thinker,omitempty"`
 	// Knowledge is the OKF bundle directory, relative to the desk. Default: knowledge.
 	Knowledge string `json:"knowledge,omitempty"`
-	// Listen is the address for ingest watchers (POST /v1/ingest/<watcher>), e.g. 127.0.0.1:7714. Empty: off.
+	// Listen is the address of the HTTP ingest interface (POST /v1/ingest/<watcher>), e.g. 127.0.0.1:7714, for
+	// watchers on other machines and webhooks. Empty: off; local watchers use inkwell emit.
 	Listen string `json:"listen,omitempty"`
+	// IngestToken, if set, is required as "Authorization: Bearer <token>" on HTTP ingest.
+	IngestToken string `json:"ingestToken,omitempty"`
 	// Debounce is how long events must be quiet before a pass; MaxWait caps the wait; Review is how often a pass
 	// runs with no new events, to look at the watchers. Go durations.
 	Debounce string `json:"debounce,omitempty"`
@@ -100,6 +104,7 @@ func Open(dir string, b backend.Backend) (*Desk, error) {
 			cfg.Knowledge = c.Knowledge
 		}
 		cfg.Listen = c.Listen
+		cfg.IngestToken = c.IngestToken
 		for _, kv := range []struct {
 			dst *string
 			v   string
@@ -226,8 +231,8 @@ func (d *Desk) appendEvent(watcher, key, body string, refs ...string) (Event, bo
 
 // Emit records an event from a watcher. A repeated key is ignored, so a source may report the same thing twice.
 func (d *Desk) Emit(watcher, key, body string) (Event, bool, error) {
-	if _, ok := d.watcher(watcher); !ok {
-		return Event{}, false, fmt.Errorf("no watcher %q", watcher)
+	if w, ok := d.watcher(watcher); !ok || w.Status == WatcherRetired {
+		return Event{}, false, fmt.Errorf("no running watcher %q", watcher)
 	}
 	unlock, err := d.lock()
 	if err != nil {
@@ -801,39 +806,47 @@ func union(a, b []string) []string {
 	return a
 }
 
-var watcherID = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+var watcherID = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,21}$`)
+
+var fileName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+// MaxWatcherFile caps one file of a watcher's program.
+const MaxWatcherFile = 64 * 1024
 
 // CheckWatcher validates a watcher definition at the trust boundary (the owner's CLI or the agent's answer).
 func CheckWatcher(w Watcher) error {
 	if !watcherID.MatchString(w.ID) {
-		return fmt.Errorf("watcher id %q: 1-32 of a-z 0-9 _ -", w.ID)
+		return fmt.Errorf("watcher id %q: 1-22 of a-z 0-9 _ -", w.ID)
 	}
 	if w.ID == "request" || w.ID == "runs" {
 		return fmt.Errorf("%s is built in", w.ID)
 	}
-	switch w.Kind {
-	case KindPoll:
-		if strings.TrimSpace(w.Spec["command"]) == "" {
-			return errors.New("a poll watcher needs a command")
-		}
-		if every := w.Spec["every"]; every != "" {
-			if v, err := time.ParseDuration(every); err != nil || v < 10*time.Second {
-				return fmt.Errorf("every %q: a Go duration of at least 10s", every)
-			}
-		}
-	case KindStream:
-		if strings.TrimSpace(w.Spec["command"]) == "" {
-			return errors.New("a stream watcher needs a command")
-		}
-	case KindIngest:
-	default:
-		return fmt.Errorf("watcher kind %q: poll, stream or ingest", w.Kind)
+	if w.Kind != KindProcess {
+		return fmt.Errorf("watcher kind %q: a watcher is a process", w.Kind)
+	}
+	if strings.TrimSpace(w.Spec["command"]) == "" {
+		return errors.New("a watcher needs a command")
 	}
 	if strings.TrimSpace(w.Purpose) == "" {
 		return errors.New("a watcher needs a purpose")
 	}
 	return nil
 }
+
+func checkFiles(files map[string]string) error {
+	for name, data := range files {
+		if !fileName.MatchString(name) {
+			return fmt.Errorf("watcher file %q: a plain file name (letters, digits, . _ -)", name)
+		}
+		if len(data) > MaxWatcherFile {
+			return fmt.Errorf("watcher file %s is %d bytes; the limit is %d", name, len(data), MaxWatcherFile)
+		}
+	}
+	return nil
+}
+
+// WatcherDir is where a watcher's program lives and runs: watchers/<id> in the desk.
+func (d *Desk) WatcherDir(id string) string { return filepath.Join(d.Dir, "watchers", id) }
 
 func (d *Desk) checkChange(c WatcherChange) error {
 	cur, exists := d.watcher(c.Watcher.ID)
@@ -842,12 +855,12 @@ func (d *Desk) checkChange(c WatcherChange) error {
 		if exists && cur.Status != WatcherRetired {
 			return fmt.Errorf("watcher %s exists; tune it instead", c.Watcher.ID)
 		}
-		return CheckWatcher(c.Watcher)
+		return errors.Join(CheckWatcher(c.Watcher), checkFiles(c.Files))
 	case ChangeTune:
 		if !exists {
 			return fmt.Errorf("no watcher %s to tune", c.Watcher.ID)
 		}
-		return CheckWatcher(c.Watcher)
+		return errors.Join(CheckWatcher(c.Watcher), checkFiles(c.Files))
 	case ChangeRetire:
 		if !exists {
 			return fmt.Errorf("no watcher %s to retire", c.Watcher.ID)
@@ -862,17 +875,41 @@ func (d *Desk) checkChange(c WatcherChange) error {
 
 func describeChange(c WatcherChange) string {
 	w := c.Watcher
-	switch c.Action {
-	case ChangeRetire:
+	if c.Action == ChangeRetire {
 		return "Retire watcher " + w.ID + "."
 	}
-	parts := []string{fmt.Sprintf("%s watcher %s (%s): %s", c.Action, w.ID, w.Kind, w.Purpose)}
-	for _, k := range []string{"command", "every"} {
-		if v := w.Spec[k]; v != "" {
-			parts = append(parts, k+": "+v)
-		}
+	parts := []string{fmt.Sprintf("%s watcher %s: %s", c.Action, w.ID, w.Purpose), "command: " + w.Spec["command"]}
+	for _, name := range sortedKeys(c.Files) {
+		parts = append(parts, fmt.Sprintf("file %s (%d bytes)", name, len(c.Files[name])))
 	}
 	return strings.Join(parts, "\n")
+}
+
+func sortedKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// writeFiles puts a watcher's program into its directory.
+func (d *Desk) writeFiles(id string, files map[string]string) error {
+	dir := d.WatcherDir(id)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	for name, data := range files {
+		mode := os.FileMode(0o644)
+		if strings.HasPrefix(data, "#!") {
+			mode = 0o755
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), mode); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (d *Desk) applyChange(c WatcherChange) error {
@@ -883,10 +920,16 @@ func (d *Desk) applyChange(c WatcherChange) error {
 	case ChangeRetire:
 		return d.SetWatcherStatus(c.Watcher.ID, WatcherRetired)
 	case ChangeCreate:
+		if err := d.writeFiles(c.Watcher.ID, c.Files); err != nil {
+			return err
+		}
 		w := c.Watcher
 		w.By, w.Status = "agent", WatcherTrial
 		return d.defineWatcher(w)
 	default:
+		if err := d.writeFiles(c.Watcher.ID, c.Files); err != nil {
+			return err
+		}
 		cur, _ := d.watcher(c.Watcher.ID)
 		w := c.Watcher
 		w.By, w.Status = cur.By, cur.Status
@@ -900,11 +943,20 @@ func (d *Desk) defineWatcher(w Watcher) error {
 		return err
 	}
 	defer unlock()
+	recs, err := store.Read[watcherRecord](d.state("watchers.jsonl"))
+	if err != nil {
+		return err
+	}
+	// The record count makes every definition's revision unique, however fast they come.
+	w.Rev = fmt.Sprintf("%d", len(recs)+1)
 	return store.Append(d.state("watchers.jsonl"), watcherRecord{Kind: "defined", At: d.stamp(), Watcher: &w})
 }
 
 // AddWatcher is the owner adding a watcher directly. It is active at once: the owner approved it by adding it.
 func (d *Desk) AddWatcher(w Watcher) error {
+	if w.Kind == "" {
+		w.Kind = KindProcess
+	}
 	if err := CheckWatcher(w); err != nil {
 		return err
 	}
@@ -1061,4 +1113,10 @@ func (d *Desk) EmitMany(watcher string, signals []Signal, limit int) ([]Event, e
 		out = append(out, e)
 	}
 	return out, nil
+}
+
+// Running reports whether a watcher exists and is not retired.
+func (d *Desk) Running(id string) bool {
+	w, ok := d.watcher(id)
+	return ok && w.Status != WatcherRetired
 }

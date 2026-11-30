@@ -142,3 +142,21 @@ func (h HC) Attach(address string) error {
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	return cmd.Run()
 }
+
+// Stopper can end and remove terminals; the engine uses it to stop watchers.
+type Stopper interface {
+	Kill(ctx context.Context, address string) error
+	Remove(ctx context.Context, address string) error
+}
+
+// Kill ends the terminal's program.
+func (h HC) Kill(ctx context.Context, address string) error {
+	_, err := h.run(ctx, "kill", address)
+	return err
+}
+
+// Remove deletes a finished terminal.
+func (h HC) Remove(ctx context.Context, address string) error {
+	_, err := h.run(ctx, "rm", address)
+	return err
+}
