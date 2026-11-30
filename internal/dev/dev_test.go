@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -89,5 +90,25 @@ func TestBuild(t *testing.T) {
 	}
 	if _, err := os.Stat(out); err != nil {
 		t.Fatal("a failed build removed the working binary")
+	}
+}
+
+func TestRunRefusesASecondCopy(t *testing.T) {
+	src := tree(t)
+	dir := filepath.Join(src, ".inkwell", "dev")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "lock"), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(dir, "lock.pid"), []byte("4242"), 0o644)
+	if err := Run(src, nil); err == nil || !strings.Contains(err.Error(), "already running") || !strings.Contains(err.Error(), "4242") {
+		t.Fatalf("second copy: %v", err)
 	}
 }

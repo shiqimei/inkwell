@@ -81,7 +81,8 @@ func Build(ctx context.Context, src, out string) error {
 	if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
 		return err
 	}
-	tmp := out + ".tmp"
+	// Its own temp name: two builds at once must not swap halves of each other's binary.
+	tmp := fmt.Sprintf("%s.tmp-%d-%d", out, os.Getpid(), time.Now().UnixNano())
 	cmd := exec.CommandContext(ctx, g, "build", "-o", tmp, "./cmd/inkwell")
 	cmd.Dir = src
 	var buf bytes.Buffer
@@ -161,6 +162,20 @@ func Run(src string, args []string) error {
 	dir := filepath.Join(src, ".inkwell", "dev")
 	bin := filepath.Join(dir, "inkwell")
 	next := filepath.Join(dir, "inkwell.next")
+	// One inkwell dev per checkout: a second one would share these files, and one of the two would miss reloads.
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	lock, err := os.OpenFile(filepath.Join(dir, "lock"), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		owner, _ := os.ReadFile(filepath.Join(dir, "lock.pid"))
+		return fmt.Errorf("inkwell dev is already running in %s (pid %s); use that one, or quit it first", src, strings.TrimSpace(string(owner)))
+	}
+	_ = os.WriteFile(filepath.Join(dir, "lock.pid"), []byte(fmt.Sprint(os.Getpid())), 0o644)
 	ctx := context.Background()
 
 	fmt.Fprintf(os.Stderr, "inkwell dev: building %s\n", src)
