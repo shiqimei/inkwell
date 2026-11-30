@@ -124,9 +124,7 @@ A local server prefills slowly (oMLX on an M4 Pro: ~500 tok/s), so a cold 128k p
 
 ## Logo
 
-`assets/logo.svg` (app icon on paper), `assets/mark.svg` (the mark alone) and `assets/mark-mono.svg` (one color):
-a fountain-pen nib in ink indigo whose breather hole is an eye, writing one stroke. See it, think it through,
-write it down.
+`assets/logo.svg` (app icon), `assets/mark.svg` and `assets/mark-mono.svg`: a fountain-pen nib.
 
 ## License
 
