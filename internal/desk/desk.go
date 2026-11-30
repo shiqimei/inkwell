@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/shiqimei/inkwell/internal/agentprep"
 	"github.com/shiqimei/inkwell/internal/backend"
 	"github.com/shiqimei/inkwell/internal/store"
 )
@@ -57,8 +58,9 @@ type Config struct {
 func DefaultConfig() Config {
 	return Config{
 		Agents: map[string][]string{
-			"claude": {"claude"},
-			"codex":  {"codex"},
+			// Runs are unattended: nothing may stop to ask for permission (the same flags Fennec launches with).
+			"claude": {"env", "IS_SANDBOX=1", "claude", "--permission-mode", "bypassPermissions"},
+			"codex":  {"codex", "-c", `sandbox_mode="danger-full-access"`, "-c", `approval_policy="never"`},
 		},
 		Agent:        "claude",
 		Thinker:      []string{"claude", "-p", "--permission-mode", "plan"},
@@ -716,6 +718,14 @@ func (d *Desk) start(ctx context.Context, it Item) (RunView, error) {
 	labels["inkwell.run"] = id
 	labels["inkwell.proposal"] = it.ID
 	full := append(append([]string(nil), argv...), Prompt(it))
+	if agentprep.IsClaude(argv) && os.Getenv("INKWELL_NO_TRUST") == "" {
+		// Claude Code would stop at its folder-trust prompt with nobody to answer.
+		if profile, err := agentprep.ClaudeProfile(); err == nil {
+			if err := agentprep.TrustClaude(profile, d.Workdir()); err != nil {
+				_, _, _ = d.appendEvent("runs", it.ID+":trust", fmt.Sprintf("could not mark %s trusted for Claude Code: %v", d.Workdir(), err))
+			}
+		}
+	}
 	t, err := d.Backend.Start(ctx, backend.Spec{Name: name, Workdir: d.Workdir(), Argv: full, Labels: labels})
 	if err != nil {
 		_, _, _ = d.appendEvent("runs", it.ID+":start-failed", fmt.Sprintf("%s could not start on %s: %v", it.ID, agent, err))

@@ -93,6 +93,8 @@ func (f *fakeBackend) live(name string) []*fakeTerm {
 // setup makes a desk whose thinker prints answer.md, ignoring the prompt.
 func setup(t *testing.T) (*Engine, *fakeBackend) {
 	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	dir := t.TempDir()
 	if _, err := desk.Init(dir); err != nil {
 		t.Fatal(err)

@@ -1,10 +1,18 @@
 {
   "agents": {
     "claude": [
-      "claude"
+      "env",
+      "IS_SANDBOX=1",
+      "claude",
+      "--permission-mode",
+      "bypassPermissions"
     ],
     "codex": [
-      "codex"
+      "codex",
+      "-c",
+      "sandbox_mode=\"danger-full-access\"",
+      "-c",
+      "approval_policy=\"never\""
     ]
   },
   "agent": "claude",

@@ -45,6 +45,8 @@ func (f *fake) Attach(string) error                                 { return nil
 
 func newDesk(t *testing.T) (*Desk, *fake) {
 	t.Helper()
+	t.Setenv("HOME", t.TempDir()) // runs trust their workdir in ~/.claude.json; keep the real one out of it
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	dir := t.TempDir()
 	if _, err := Init(dir); err != nil {
 		t.Fatal(err)
@@ -70,7 +72,7 @@ func TestRequestRunsRightAway(t *testing.T) {
 		t.Fatalf("started %d runs", len(f.started))
 	}
 	s := f.started[0]
-	if got := strings.Join(s.Argv, " "); got != "codex 列表刷新太慢\nsecond line" {
+	if got := strings.Join(s.Argv, " "); !strings.HasPrefix(got, "codex -c") || !strings.HasSuffix(got, "列表刷新太慢\nsecond line") {
 		t.Fatalf("argv = %q", got)
 	}
 	if s.Labels["inkwell.desk"] != d.ID || s.Labels["inkwell.proposal"] != it.ID || s.Labels["inkwell.run"] != run.ID {
@@ -305,5 +307,25 @@ func TestBlameSplitsRejections(t *testing.T) {
 	}
 	if rate, ok := s.Acceptance(); !ok || rate != 0 {
 		t.Fatalf("acceptance = %d %v", rate, ok)
+	}
+}
+
+func TestClaudeRunTrustsWorkdir(t *testing.T) {
+	d, _ := newDesk(t)
+	if _, _, err := d.Request(context.Background(), "x", "claude"); err != nil {
+		t.Fatal(err)
+	}
+	home, _ := os.UserHomeDir()
+	data, err := os.ReadFile(filepath.Join(home, ".claude.json"))
+	if err != nil || !strings.Contains(string(data), `"hasTrustDialogAccepted": true`) || !strings.Contains(string(data), d.Workdir()) {
+		t.Fatalf("profile = %s %v", data, err)
+	}
+	// Codex has no such prompt; nothing is written for it.
+	os.Remove(filepath.Join(home, ".claude.json"))
+	if _, _, err := d.Request(context.Background(), "y", "codex"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".claude.json")); err == nil {
+		t.Fatal("a codex run wrote Claude's profile")
 	}
 }
