@@ -47,6 +47,10 @@ type Config struct {
 	Review   string `json:"review,omitempty"`
 	// MaxProposals caps the work proposals one pass may file.
 	MaxProposals int `json:"maxProposals,omitempty"`
+	// Budget is how many proposals the owner sees per day before acceptance adjusts it; the rest wait.
+	Budget int `json:"budget,omitempty"`
+	// HoldAfter is how long done work must stay quiet (nothing attached) before it counts as held.
+	HoldAfter string `json:"holdAfter,omitempty"`
 }
 
 // DefaultConfig is what init writes and what a missing inkwell.json means.
@@ -63,6 +67,8 @@ func DefaultConfig() Config {
 		MaxWait:      "5m",
 		Review:       "6h",
 		MaxProposals: 5,
+		Budget:       5,
+		HoldAfter:    "72h",
 	}
 }
 
@@ -108,7 +114,7 @@ func Open(dir string, b backend.Backend) (*Desk, error) {
 		for _, kv := range []struct {
 			dst *string
 			v   string
-		}{{&cfg.Debounce, c.Debounce}, {&cfg.MaxWait, c.MaxWait}, {&cfg.Review, c.Review}} {
+		}{{&cfg.Debounce, c.Debounce}, {&cfg.MaxWait, c.MaxWait}, {&cfg.Review, c.Review}, {&cfg.HoldAfter, c.HoldAfter}} {
 			if kv.v != "" {
 				if _, err := time.ParseDuration(kv.v); err != nil {
 					return nil, fmt.Errorf("inkwell.json: %w", err)
@@ -118,6 +124,9 @@ func Open(dir string, b backend.Backend) (*Desk, error) {
 		}
 		if c.MaxProposals > 0 {
 			cfg.MaxProposals = c.MaxProposals
+		}
+		if c.Budget > 0 {
+			cfg.Budget = c.Budget
 		}
 	case !errors.Is(err, os.ErrNotExist):
 		return nil, err
@@ -294,12 +303,20 @@ func (d *Desk) Watchers() ([]WatcherView, error) {
 			s := &views[i].Score
 			s.Proposals++
 			switch {
+			case it.Status == Rejected && it.Blame == BlameProposal:
+				s.BadFix++
 			case it.Status == Rejected:
 				s.Rejected++
 			case it.Accepted:
 				s.Accepted++
 			default:
 				s.Open++
+			}
+			switch it.Status {
+			case Held:
+				s.Held++
+			case Recurred:
+				s.Recurred++
 			}
 		}
 	}
@@ -332,7 +349,21 @@ func (d *Desk) Items() ([]Item, error) {
 		case "proposed":
 			if r.Proposal != nil {
 				index[r.Proposal.ID] = len(items)
-				items = append(items, Item{Proposal: *r.Proposal, Status: Proposed, Created: r.At, Updated: r.At})
+				it := Item{Proposal: *r.Proposal, Status: Proposed, Created: r.At, Updated: r.At, Rank: len(items) + 1}
+				if r.Status == Waiting {
+					it.Status = Waiting
+				} else {
+					it.Surfaced = r.At
+				}
+				items = append(items, it)
+			}
+		case "blame":
+			if i, ok := index[r.ID]; ok {
+				items[i].Blame = r.Blame
+			}
+		case "rank":
+			if i, ok := index[r.ID]; ok {
+				items[i].Rank = r.Rank
 			}
 		case "attached":
 			if i, ok := index[r.ID]; ok {
@@ -353,8 +384,19 @@ func (d *Desk) Items() ([]Item, error) {
 			switch r.Status {
 			case Accepted:
 				it.Decided, it.Accepted = true, true
+				if r.By == "request" {
+					it.ByRequest = true
+				} else {
+					it.DecidedAt = r.At
+				}
 			case Rejected:
-				it.Decided, it.Accepted = true, false
+				it.Decided, it.Accepted, it.DecidedAt = true, false, r.At
+			case Proposed:
+				if it.Surfaced == "" {
+					it.Surfaced = r.At
+				}
+			case Done:
+				it.DoneAt = r.At
 			}
 		}
 	}
@@ -396,7 +438,9 @@ func (d *Desk) setStatus(id, status, note, by string) error {
 }
 
 // file records a new proposal and returns it with its id. Callers hold the lock.
-func (d *Desk) file(p Proposal) (Proposal, error) {
+func (d *Desk) file(p Proposal) (Proposal, error) { return d.fileAs(p, "") }
+
+func (d *Desk) fileAs(p Proposal, status string) (Proposal, error) {
 	recs, err := store.Read[proposalRecord](d.state("proposals.jsonl"))
 	if err != nil {
 		return p, err
@@ -408,11 +452,16 @@ func (d *Desk) file(p Proposal) (Proposal, error) {
 		}
 	}
 	p.ID = fmt.Sprintf("P-%04d", n+1)
-	return p, store.Append(d.state("proposals.jsonl"), proposalRecord{Kind: "proposed", At: d.stamp(), Proposal: &p})
+	return p, store.Append(d.state("proposals.jsonl"), proposalRecord{Kind: "proposed", At: d.stamp(), Proposal: &p, Status: status})
 }
 
 // Propose files a proposal for the owner to decide. It must cite at least one existing event: no signal, no proposal.
-func (d *Desk) Propose(p Proposal) (Item, error) {
+func (d *Desk) Propose(p Proposal) (Item, error) { return d.propose(p, "") }
+
+// ProposeWaiting files a proposal that waits for room in the owner's daily budget.
+func (d *Desk) ProposeWaiting(p Proposal) (Item, error) { return d.propose(p, Waiting) }
+
+func (d *Desk) propose(p Proposal, status string) (Item, error) {
 	if p.Kind == "" {
 		p.Kind = ProposalWork
 	}
@@ -476,7 +525,7 @@ func (d *Desk) Propose(p Proposal) (Item, error) {
 			p.Watchers = append(p.Watchers, e.Watcher)
 		}
 	}
-	p, err = d.file(p)
+	p, err = d.fileAs(p, status)
 	unlock()
 	if err != nil {
 		return Item{}, err
@@ -536,7 +585,7 @@ func (d *Desk) Decide(ctx context.Context, id string, accept bool, note string) 
 	if err != nil {
 		return Item{}, nil, err
 	}
-	if !it.Open() {
+	if !it.Decidable() {
 		return it, nil, fmt.Errorf("%s is already %s", it.ID, it.Status)
 	}
 	note = strings.TrimSpace(note)
@@ -581,7 +630,7 @@ func (d *Desk) Decide(ctx context.Context, id string, accept bool, note string) 
 
 // Prompt is what the agent is given for an item. A request is passed through as the owner wrote it.
 func Prompt(it Item) string {
-	if len(it.Watchers) == 1 && it.Watchers[0] == "request" {
+	if it.FromRequest() {
 		return it.Task
 	}
 	var b strings.Builder
@@ -1022,7 +1071,7 @@ func (d *Desk) Attach(id string, eventIDs []string) (Item, error) {
 		return it, err
 	}
 	err = store.Append(d.state("proposals.jsonl"), proposalRecord{Kind: "attached", At: d.stamp(), ID: it.ID, Events: ids, Watchers: watchers})
-	if err == nil && it.Status == Done {
+	if err == nil && (it.Status == Done || it.Status == Held) {
 		err = d.setStatus(it.ID, Recurred, "", "inkwell")
 	}
 	unlock()
@@ -1119,4 +1168,146 @@ func (d *Desk) EmitMany(watcher string, signals []Signal, limit int) ([]Event, e
 func (d *Desk) Running(id string) bool {
 	w, ok := d.watcher(id)
 	return ok && w.Status != WatcherRetired
+}
+
+// SetBlame records what a rejection counts against.
+func (d *Desk) SetBlame(id, blame string) error {
+	it, err := d.Item(id)
+	if err != nil {
+		return err
+	}
+	if it.Status != Rejected {
+		return fmt.Errorf("%s is %s, not rejected", it.ID, it.Status)
+	}
+	if blame != BlameWatcher && blame != BlameProposal {
+		return fmt.Errorf("blame %q: watcher or proposal", blame)
+	}
+	return store.Append(d.state("proposals.jsonl"), proposalRecord{Kind: "blame", At: d.stamp(), ID: it.ID, Blame: blame})
+}
+
+// SetRanks reorders proposals: ids[0] comes first. Only waiting and open proposals are ranked.
+func (d *Desk) SetRanks(ids []string) error {
+	unlock, err := d.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	// A newer ranking always comes before an older one, so each ranking starts below every earlier one.
+	base := -int(d.now().UnixMilli()) * 1000
+	for i, id := range ids {
+		if err := store.Append(d.state("proposals.jsonl"), proposalRecord{Kind: "rank", At: d.stamp(), ID: NormalizeID("P", id), Rank: base + i}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// MarkHeld records that a done proposal's fix held.
+func (d *Desk) MarkHeld(id, note string) error {
+	it, err := d.Item(id)
+	if err != nil {
+		return err
+	}
+	if it.Status != Done {
+		return fmt.Errorf("%s is %s; only done work can hold", it.ID, it.Status)
+	}
+	return d.setStatus(it.ID, Held, note, "inkwell")
+}
+
+// HoldQuiet marks done work held when nothing about it came back for the given time. It returns the ids it marked.
+func (d *Desk) HoldQuiet(after time.Duration) ([]string, error) {
+	items, err := d.Items()
+	if err != nil {
+		return nil, err
+	}
+	var held []string
+	for _, it := range items {
+		if it.Status != Done || it.DoneAt == "" {
+			continue
+		}
+		t, err := time.Parse(time.RFC3339, it.DoneAt)
+		if err != nil || d.now().Sub(t) < after {
+			continue
+		}
+		if err := d.setStatus(it.ID, Held, fmt.Sprintf("nothing came back for %s", after), "inkwell"); err != nil {
+			return held, err
+		}
+		held = append(held, it.ID)
+	}
+	return held, nil
+}
+
+// Budget is how many proposals the owner sees per day, adjusted by recent acceptance: generous when the owner
+// accepts most of what is proposed, tight when they don't. It returns the budget and how much of it today used.
+func (d *Desk) Budget(base int) (budget, used int, err error) {
+	if base < 1 {
+		base = 1
+	}
+	items, err := d.Items()
+	if err != nil {
+		return 0, 0, err
+	}
+	today := d.now().Local().Format("2006-01-02")
+	var decided []Item
+	for _, it := range items { // newest first
+		if it.FromRequest() || it.Kind == ProposalWatcher {
+			continue
+		}
+		if it.Surfaced != "" {
+			if t, err := time.Parse(time.RFC3339, it.Surfaced); err == nil && t.Local().Format("2006-01-02") == today {
+				used++
+			}
+		}
+		if it.DecidedAt != "" && len(decided) < 20 {
+			decided = append(decided, it)
+		}
+	}
+	budget = base
+	if len(decided) >= 5 {
+		acc := 0
+		for _, it := range decided {
+			if it.Accepted {
+				acc++
+			}
+		}
+		switch rate := acc * 100 / len(decided); {
+		case rate >= 70:
+			budget = max(base+1, base*3/2)
+		case rate < 30:
+			budget = max(1, base/2)
+		}
+	}
+	return budget, used, nil
+}
+
+// Promote moves waiting proposals in front of the owner, best ranked first, while today's budget has room. It
+// returns the ids it promoted.
+func (d *Desk) Promote(base int) ([]string, error) {
+	budget, used, err := d.Budget(base)
+	if err != nil || used >= budget {
+		return nil, err
+	}
+	items, err := d.Items()
+	if err != nil {
+		return nil, err
+	}
+	var waiting []Item
+	for _, it := range items {
+		if it.Status == Waiting {
+			waiting = append(waiting, it)
+		}
+	}
+	sort.SliceStable(waiting, func(i, j int) bool { return waiting[i].Rank < waiting[j].Rank })
+	var out []string
+	for _, it := range waiting {
+		if used >= budget {
+			break
+		}
+		if err := d.setStatus(it.ID, Proposed, "", "inkwell"); err != nil {
+			return out, err
+		}
+		used++
+		out = append(out, it.ID)
+	}
+	return out, nil
 }

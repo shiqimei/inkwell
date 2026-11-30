@@ -37,6 +37,8 @@ type Engine struct {
 	mu       sync.Mutex
 	thinking string
 	procs    map[string]*proc
+	// tidied is when the engine last promoted waiting proposals and marked quiet work held.
+	tidied time.Time
 }
 
 // proc is what the engine knows about one watcher's process.
@@ -121,6 +123,10 @@ func (e *Engine) step(ctx context.Context) {
 	}
 	if err := e.Supervise(ctx, watchers); err != nil {
 		e.Log.Printf("supervise: %v", err)
+	}
+	if time.Since(e.tidied) >= time.Minute {
+		e.tidied = time.Now()
+		e.Tidy()
 	}
 	if trigger := e.due(); trigger != "" {
 		e.mu.Lock()
@@ -345,4 +351,19 @@ func (e *Engine) Handler() http.Handler {
 		_ = json.NewEncoder(w).Encode(map[string]any{"new": true, "id": events[0].ID})
 	})
 	return mux
+}
+
+// Tidy marks done work held when nothing came back about it for holdAfter, and promotes waiting proposals while
+// today's budget has room.
+func (e *Engine) Tidy() {
+	if held, err := e.D.HoldQuiet(desk.Duration(e.D.Config.HoldAfter, 72*time.Hour)); err != nil {
+		e.Log.Printf("hold: %v", err)
+	} else if len(held) > 0 {
+		e.Log.Printf("held (quiet): %v", held)
+	}
+	if promoted, err := e.D.Promote(e.D.Config.Budget); err != nil {
+		e.Log.Printf("promote: %v", err)
+	} else if len(promoted) > 0 {
+		e.Log.Printf("promoted from waiting: %v", promoted)
+	}
 }

@@ -62,6 +62,17 @@ const (
 	Failed   = "failed"
 	// Recurred is a done proposal whose problem came back: new events were attached to it. It is open again.
 	Recurred = "recurred"
+	// Held is a done proposal whose fix held: its check passed, or nothing about it came back for a while.
+	Held = "held"
+	// Waiting is a proposal over today's budget: filed, ranked, and offered to the owner when there is room.
+	Waiting = "waiting"
+)
+
+// Blame says what a rejection counts against: "this kind of thing doesn't matter" is the watcher's fault, "the fix is
+// wrong" is the proposal's. Only watcher blame lowers a watcher's acceptance.
+const (
+	BlameWatcher  = "watcher"
+	BlameProposal = "proposal"
 )
 
 // Watcher statuses.
@@ -113,10 +124,19 @@ type proposalRecord struct {
 	// Events and Watchers are set on "attached": more signal for the same proposal.
 	Events   []string `json:"events,omitempty"`
 	Watchers []string `json:"watchers,omitempty"`
+	// Blame is set on "blame" records; Rank on "rank" records (lower comes first).
+	Blame string `json:"blame,omitempty"`
+	Rank  int    `json:"rank,omitempty"`
 }
 
 // Open reports whether the owner can still decide on the item.
 func (it Item) Open() bool { return it.Status == Proposed || it.Status == Recurred }
+
+// Decidable reports whether the owner may accept or reject it: open, or waiting for room in the budget.
+func (it Item) Decidable() bool { return it.Open() || it.Status == Waiting }
+
+// FromRequest reports whether the item is the owner's own request.
+func (it Item) FromRequest() bool { return it.ByRequest }
 
 // Item is a proposal with where it stands now.
 type Item struct {
@@ -128,6 +148,18 @@ type Item struct {
 	// Decided is true once the owner (or the request watcher) accepted or rejected it.
 	Decided  bool
 	Accepted bool
+	// Surfaced is when it was first put in front of the owner (filed as proposed, or promoted from waiting).
+	Surfaced string
+	// Rank orders waiting and open proposals; lower comes first. Default: filing order.
+	Rank int
+	// Blame is what its rejection counts against (BlameWatcher or BlameProposal); empty until classified.
+	Blame string
+	// DecidedAt is when the owner decided.
+	DecidedAt string
+	// DoneAt is when its run finished.
+	DoneAt string
+	// ByRequest is true for the owner's own requests, which the request watcher accepts on their behalf.
+	ByRequest bool
 }
 
 // Run is one agent working on one proposal in one terminal.
@@ -176,8 +208,23 @@ type RunView struct {
 type Score struct {
 	Proposals int
 	Accepted  int
-	Rejected  int
-	Open      int
+	// Rejected counts rejections blamed on the watcher (or not classified yet): "doesn't matter".
+	Rejected int
+	// BadFix counts rejections blamed on the proposal: the signal was real, the fix was wrong.
+	BadFix int
+	Open   int
+	// Held and Recurred are outcomes of accepted work: the fix held, or the problem came back.
+	Held     int
+	Recurred int
+}
+
+// Acceptance is accepted over accepted plus watcher-blamed rejections, and whether there is anything to rate.
+func (s Score) Acceptance() (int, bool) {
+	n := s.Accepted + s.Rejected
+	if n == 0 {
+		return 0, false
+	}
+	return s.Accepted * 100 / n, true
 }
 
 // WatcherView is a watcher with its scoreboard row.

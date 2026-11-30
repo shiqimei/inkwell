@@ -304,8 +304,27 @@ The thinker answers in sections, split only at these headings so knowledge bodie
 ## Watcher: create|tune|retire <id>   Purpose, Why, Command, File: <name> + fenced code
 ## Knowledge: <id>            front matter + body
 ## Skip: P-0007 <reason>      digests a rejection without an entry
+## Blame: P-0007 watcher|proposal     what the rejection counts against
+## Held: P-0003 <evidence>    the fix held
+## Rank: P-0009, P-0006       new order for waiting and open proposals
+## Wake: 24h <reason>         look again later
 Noise: <what was set aside>
 ```
+
+### Closing the loop
+
+- **Outcomes.** A done proposal becomes `held` when a pass sees its check pass, or on its own after `holdAfter`
+  (default 72h) with nothing attached to it. New events attached to a done or held proposal make it `recurred`, which
+  is open again: accepting it runs the work again. Held and recurred are counted per watcher, next to acceptance.
+- **Blame.** Each rejection is classified by the next pass: `watcher` ("this kind of thing doesn't matter") lowers
+  the watcher's acceptance; `proposal` ("the fix is wrong") is counted as a wrong fix and doesn't. A trial watcher
+  rejected three times with nothing accepted is flagged in the prompt for retiring or retuning.
+- **Budget.** The owner sees `budget` proposals a day (default 5). With at least 5 recent decisions, it grows by half
+  when 70% or more were accepted and halves below 30%. A pass files proposals in order of importance: the first go to
+  the owner while today's budget lasts, the rest are `waiting`. Once a minute the engine promotes waiting proposals,
+  best ranked first (a pass can re-rank), while there is room; the owner can also decide on a waiting one directly.
+- **Wake.** A pass can ask to be woken after a while ("2d: check the crash rate after the release"); the engine starts
+  a pass then.
 
 ### Commands
 
@@ -334,8 +353,8 @@ inkwell events | emit [-key K] <watcher> <text>|-
    (Done.)
 3. **Knowledge.** Harness-level OKF: validated writes, pushed recall, rejection digestion, owner-edit detection.
    (Done.)
-4. **Watchers by the agent.** Scoreboard, review pass, `watcher` proposals.
-5. **Closed loop.** Checks, `held` and `recurred`, ranking and the daily budget.
+4. **Watchers by the agent.** Scoreboard, review pass, `watcher` proposals, rejections split by blame. (Done.)
+5. **Closed loop.** Checks, `held` and `recurred`, ranking and the daily budget, wake-ups. (Done.)
 
 ## Not in scope
 

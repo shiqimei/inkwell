@@ -27,6 +27,7 @@ type Input struct {
 	OwnerEdits []knowledge.Entry
 	Watchers   []desk.WatcherView
 	Open       []desk.Item
+	Waiting    []desk.Item
 	Recent     []desk.Item
 	Decisions  []desk.Item
 	Undigested []desk.Item
@@ -35,12 +36,34 @@ type Input struct {
 	OlderEvents  int
 	Feedback     []string
 	MaxProposals int
+	// Budget is how many proposals the owner sees per day and Used how many today already took; proposals beyond it
+	// are filed as waiting.
+	Budget int
+	Used   int
 }
 
 // Attach adds events to an existing proposal.
 type Attach struct {
 	ID     string
 	Events []string
+}
+
+// Held marks done work whose fix held.
+type Held struct {
+	ID   string
+	Note string
+}
+
+// Blame classifies a rejection.
+type Blame struct {
+	ID    string
+	Blame string
+}
+
+// Wake asks for a pass at a later time.
+type Wake struct {
+	After  string
+	Reason string
 }
 
 // Skip digests a rejection without writing knowledge.
@@ -56,7 +79,12 @@ type Result struct {
 	Watchers  []desk.Proposal
 	Knowledge []knowledge.Entry
 	Skips     []Skip
-	Noise     string
+	Held      []Held
+	Blames    []Blame
+	// Rank is a new order for waiting and open proposals, best first.
+	Rank  []string
+	Wakes []Wake
+	Noise string
 	// Problems are sections that could not be used, with why; the next pass is told about them.
 	Problems []string
 }
@@ -73,6 +101,15 @@ How to work:
 - Investigate before proposing when it is cheap: read the code, the log, the issue (read-only; change nothing).
   A proposal you have not checked hands the thinking back to the owner.
 - Each work proposal says how we will know it worked (Check): which watcher would show it, and what change counts.
+  When a done proposal's check shows its fix held, mark it Held; if its problem shows up again, attach the new events
+  (it reopens as recurred). Done work nothing comes back about is marked held after a while on its own.
+- The owner sees a limited number of proposals per day (the budget below; it grows when they accept most of what you
+  propose and shrinks when they don't). Proposals beyond it are kept as waiting and offered later, best ranked first:
+  file the most important first, and use Rank to reorder waiting and open proposals when something changes.
+- When the owner rejects something, say what the rejection counts against with Blame: "watcher" if the reason means
+  this kind of thing does not matter (it lowers that watcher's acceptance), "proposal" if the signal was real but
+  your fix was wrong.
+- If something should be looked at again later (24 hours after a fix ships, after a release), ask with Wake.
 - Watchers decide what you can see, and you write them. A watcher is one long-running process, in any language
   (bash, python, node, go), that keeps looking at one thing and reports events by running
   ` + "`" + `"$INKWELL" emit "$INKWELL_WATCHER" <text>` + "`" + ` (or piping lines into ` + "`" + `"$INKWELL" emit "$INKWELL_WATCHER" -` + "`" + `, one event
@@ -131,6 +168,16 @@ tags: [a, b]
 ## Skip: P-0007
 <why this rejection needs no knowledge entry>
 
+## Blame: P-0007 watcher
+
+## Held: P-0003
+<the events or evidence showing the fix held>
+
+## Rank: P-0009, P-0006, P-0011
+
+## Wake: 24h
+<what to look at then>
+
 If nothing meets the bar, write no proposals; still digest rejections, and still end with the Noise line.`
 
 // Prompt renders the input.
@@ -177,7 +224,12 @@ func Prompt(in Input) string {
 		if cmd := w.Spec["command"]; cmd != "" {
 			fmt.Fprintf(&b, " Command: `%s` (files in watchers/%s/).", cmd, w.ID)
 		}
-		fmt.Fprintf(&b, " Proposals %d: accepted %d, rejected %d, open %d.\n", s.Proposals, s.Accepted, s.Rejected, s.Open)
+		fmt.Fprintf(&b, " Proposals %d: accepted %d, rejected as not mattering %d, rejected as a wrong fix %d, open %d; outcomes: held %d, recurred %d.",
+			s.Proposals, s.Accepted, s.Rejected, s.BadFix, s.Open, s.Held, s.Recurred)
+		if w.Status == desk.WatcherTrial && s.Accepted == 0 && s.Rejected >= 3 {
+			b.WriteString(" On trial and never accepted: consider retiring or retuning it.")
+		}
+		b.WriteString("\n")
 	}
 
 	item := func(it desk.Item) {
@@ -190,6 +242,13 @@ func Prompt(in Input) string {
 	if len(in.Open) > 0 {
 		b.WriteString("\n## Open proposals (waiting for the owner)\n\n")
 		for _, it := range in.Open {
+			item(it)
+		}
+	}
+	fmt.Fprintf(&b, "\n## Budget\n\nThe owner sees %d proposals a day; %d used today, so %d more this pass go straight to them. Beyond that, at most %d per pass are filed as waiting.\n", in.Budget, in.Used, max(0, in.Budget-in.Used), max(1, in.MaxProposals))
+	if len(in.Waiting) > 0 {
+		b.WriteString("\n## Waiting proposals (over budget; offered best ranked first)\n\n")
+		for _, it := range in.Waiting {
 			item(it)
 		}
 	}
@@ -236,7 +295,7 @@ func Prompt(in Input) string {
 }
 
 var (
-	headingRE = regexp.MustCompile(`(?i)^#{2,3}\s*(proposal|attach|watcher|knowledge|skip)\s*[:：]\s*(.*)$`)
+	headingRE = regexp.MustCompile(`(?i)^#{2,3}\s*(proposal|attach|watcher|knowledge|skip|blame|held|rank|wake)\s*[:：]\s*(.*)$`)
 	fieldRE   = regexp.MustCompile(`(?i)^\s*(?:[-*]\s*)?\**(events|why|task|check|agent|command|purpose)\**\s*[:：]\**\s*(.*)$`)
 	fileRE    = regexp.MustCompile(`(?i)^\s*(?:[-*]\s*)?\**file\**\s*[:：]\**\s*` + "`?" + `([^` + "`" + `\s]+)` + "`?" + `\s*$`)
 	eventRE   = regexp.MustCompile(`(?i)\bE-?(\d{1,6})\b`)
@@ -316,6 +375,29 @@ func Parse(answer string) Result {
 				continue
 			}
 			res.Knowledge = append(res.Knowledge, knowledge.Parse(strings.TrimSuffix(s.arg, ".md"), []byte(text)))
+		case "blame":
+			ids := idRE.FindStringSubmatch(s.arg)
+			blame := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(s.arg, ids0(ids))))
+			blame = strings.Trim(blame, " :—-*`")
+			if ids == nil || (blame != desk.BlameWatcher && blame != desk.BlameProposal) {
+				res.Problems = append(res.Problems, fmt.Sprintf("blame %q: want a proposal id and watcher or proposal", s.arg))
+				continue
+			}
+			res.Blames = append(res.Blames, Blame{ID: desk.NormalizeID("P", ids[1]), Blame: blame})
+		case "held":
+			ids := idRE.FindStringSubmatch(s.arg)
+			if ids == nil {
+				res.Problems = append(res.Problems, fmt.Sprintf("held %q names no proposal", s.arg))
+				continue
+			}
+			note := strings.TrimSpace(strings.TrimPrefix(s.arg, ids[0]) + " " + strings.Join(s.lines, " "))
+			res.Held = append(res.Held, Held{ID: desk.NormalizeID("P", ids[1]), Note: strings.Trim(note, " :—-")})
+		case "rank":
+			res.Rank = Mentions(s.arg + " " + strings.Join(s.lines, " "))
+		case "wake":
+			after, reason, _ := strings.Cut(strings.TrimSpace(s.arg), " ")
+			reason = strings.TrimSpace(reason + " " + strings.Join(s.lines, " "))
+			res.Wakes = append(res.Wakes, Wake{After: after, Reason: strings.TrimSpace(reason)})
 		case "skip":
 			ids := idRE.FindStringSubmatch(s.arg)
 			if ids == nil {
@@ -403,4 +485,11 @@ func Mentions(text string) []string {
 		out = append(out, desk.NormalizeID("P", m[1]))
 	}
 	return out
+}
+
+func ids0(m []string) string {
+	if m == nil {
+		return ""
+	}
+	return m[0]
 }

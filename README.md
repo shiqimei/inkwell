@@ -10,7 +10,7 @@ crashes and in-code probes into events, writes **proposals** from them, and lets
 runs on Claude Code, Codex and other backends. Your decisions are the only score: they decide which watchers survive,
 and they accumulate in a **knowledge** bundle that holds the project's goals, taste and memory.
 
-Status: milestones 1-3 (runner and TUI, sensing, knowledge). The design is in [DESIGN.md](DESIGN.md), with diagrams in
+Status: milestones 1-5 (runner and TUI, sensing, knowledge, watchers by the agent, closed loop). The design is in [DESIGN.md](DESIGN.md), with diagrams in
 [docs/DESIGN.html](docs/DESIGN.html). The earlier local-model-first version is on the
 [`archive/local-llm-first`](https://github.com/shiqimei/inkwell/tree/archive/local-llm-first) branch.
 
@@ -46,7 +46,11 @@ The rest happens on its own while the TUI (or `inkwell serve`) is open:
   wake one. The thinker (`claude -p` in plan mode by default) reads the project read-only and answers with
   proposals that cite their events, events attached to existing proposals, watcher changes, and knowledge.
 - **You decide.** Accept (`a`) runs the proposal; reject (`r`) needs one line of why. Watcher proposals change the
-  watcher set only when you accept them. Acceptance is counted per watcher (Watchers view).
+  watcher set only when you accept them. You see `budget` proposals a day (it grows when you accept most of them and
+  shrinks when you don't); the rest wait, ranked, and come up when there is room.
+- **The loop closes.** Done work becomes `held` when its check passes or nothing comes back for `holdAfter`, and
+  `recurred` (open again) when its problem shows up again. The Watchers view shows each watcher's acceptance, wrong
+  fixes (rejections where the signal was right but the fix wasn't), held and recurred.
 - **Knowledge** (`knowledge/`, an OKF bundle) holds the charter (yours), taste (learned from your decisions), and
   memory. Every rejection must become a Taste entry or an explained skip. Edit any entry by hand: the next pass is
   told what you changed.
@@ -69,7 +73,7 @@ The rest happens on its own while the TUI (or `inkwell serve`) is open:
   "workdir": "../my-app",
   "thinker": ["claude", "-p", "--permission-mode", "plan"],
   "debounce": "30s", "maxWait": "5m", "review": "6h",
-  "maxProposals": 5,
+  "maxProposals": 5, "budget": 5, "holdAfter": "72h",
   "listen": "127.0.0.1:7714"
 }
 ```

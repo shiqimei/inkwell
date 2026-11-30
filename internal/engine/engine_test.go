@@ -300,7 +300,7 @@ Noise: nothing else`)
 		t.Fatalf("record = %+v", rec)
 	}
 	joined := strings.Join(rec.Problems, "\n")
-	if !strings.Contains(joined, "over the budget") || !strings.Contains(joined, "charter refused") {
+	if !strings.Contains(joined, "over the limit") || !strings.Contains(joined, "charter refused") {
 		t.Fatalf("problems = %v", rec.Problems)
 	}
 	prompt, _ := os.ReadFile(filepath.Join(e.D.Dir, ".last-prompt"))
@@ -386,5 +386,112 @@ func TestOwnerEditWakesAPass(t *testing.T) {
 	}
 	if got := e.due(); got != "" {
 		t.Fatalf("due after the edit was seen = %q", got)
+	}
+}
+
+func TestBudgetWaitingAndPromotion(t *testing.T) {
+	e, _ := setup(t)
+	ctx := context.Background()
+	e.D.Config.MaxProposals = 5
+	e.D.Config.Budget = 2
+	var ids []string
+	for i := 0; i < 4; i++ {
+		ev, _, err := e.D.Emit("request", fmt.Sprintf("k%d", i), fmt.Sprintf("signal %d", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, ev.ID)
+	}
+	var b strings.Builder
+	for i, id := range ids {
+		fmt.Fprintf(&b, "## Proposal: Fix %d\nEvents: %s\nTask: do %d\n\n", i, id, i)
+	}
+	b.WriteString("## Rank: P-0004, P-0003\n\nNoise: -")
+	answer(t, e, b.String())
+	rec, err := e.Pass(ctx, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(rec.Filed, ",") != "P-0001,P-0002" || strings.Join(rec.Waiting, ",") != "P-0003,P-0004" || strings.Join(rec.Ranked, ",") != "P-0004,P-0003" {
+		t.Fatalf("record = %+v", rec)
+	}
+	prompt, _ := os.ReadFile(filepath.Join(e.D.Dir, ".last-prompt"))
+	if !strings.Contains(string(prompt), "The owner sees 2 proposals a day; 0 used today") {
+		t.Fatal("budget missing from the prompt")
+	}
+	// Nothing promotes while today's budget is used.
+	if got, _ := e.D.Promote(2); len(got) != 0 {
+		t.Fatalf("promoted %v with no room", got)
+	}
+	// A bigger budget makes room: the best ranked waiting proposal goes first.
+	if got, _ := e.D.Promote(3); strings.Join(got, ",") != "P-0004" {
+		t.Fatalf("promoted %v", got)
+	}
+	it, _ := e.D.Item("P-0003")
+	if it.Status != desk.Waiting || !it.Decidable() {
+		t.Fatalf("P-0003 = %+v", it)
+	}
+}
+
+func TestBudgetFollowsAcceptance(t *testing.T) {
+	e, _ := setup(t)
+	ctx := context.Background()
+	decide := func(n int, accept bool) {
+		for i := 0; i < n; i++ {
+			ev, _, _ := e.D.Emit("request", fmt.Sprintf("%v%d-%d", accept, i, time.Now().UnixNano()), "s")
+			it, err := e.D.Propose(desk.Proposal{Events: []string{ev.ID}, Title: "t", Task: "x"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			note := ""
+			if !accept {
+				note = "no"
+			}
+			if _, _, err := e.D.Decide(ctx, it.ID, accept, note); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	decide(5, false)
+	if b, _, _ := e.D.Budget(4); b != 2 {
+		t.Fatalf("budget after rejections = %d", b)
+	}
+	decide(15, true)
+	if b, _, _ := e.D.Budget(4); b != 6 {
+		t.Fatalf("budget after acceptances = %d", b)
+	}
+}
+
+func TestHeldBlameAndWake(t *testing.T) {
+	e, _ := setup(t)
+	ctx := context.Background()
+	ev, _, _ := e.D.Emit("request", "a", "slow list")
+	rejected, err := e.D.Propose(desk.Proposal{Events: []string{ev.ID}, Title: "Recolor", Task: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.D.Decide(ctx, rejected.ID, false, "colors don't matter"); err != nil {
+		t.Fatal(err)
+	}
+	answer(t, e, "## Blame: "+rejected.ID+" watcher\n\n## Skip: "+rejected.ID+" noted in blame\n\n## Wake: 2d\ncheck the list latency after the release\n\nNoise: -")
+	rec, err := e.Pass(ctx, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.Blamed) != 1 || rec.Wake == "" || !strings.Contains(rec.WakeReason, "list latency") {
+		t.Fatalf("record = %+v", rec)
+	}
+	ws, _ := e.D.Watchers()
+	if ws[0].Score.Rejected != 1 || ws[0].Score.BadFix != 0 {
+		t.Fatalf("request score = %+v", ws[0].Score)
+	}
+	if got := e.due(); got != "" {
+		t.Fatalf("woke early: %q", got)
+	}
+	if _, err := parseAfter("2h"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseAfter("10s"); err == nil {
+		t.Fatal("a 10s wake was accepted")
 	}
 }

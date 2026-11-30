@@ -34,6 +34,13 @@ type Record struct {
 	Digested  []string `json:"digested,omitempty"`
 	Problems  []string `json:"problems,omitempty"`
 	Noise     string   `json:"noise,omitempty"`
+	Waiting   []string `json:"waiting,omitempty"`
+	Held      []string `json:"held,omitempty"`
+	Blamed    []string `json:"blamed,omitempty"`
+	Ranked    []string `json:"ranked,omitempty"`
+	// Wake is when this pass asked to be looked at again, and why.
+	Wake       string `json:"wake,omitempty"`
+	WakeReason string `json:"wakeReason,omitempty"`
 }
 
 // Passes returns every pass, merged so each appears once with its latest state, oldest first.
@@ -131,6 +138,13 @@ func (e *Engine) due() string {
 	if edits, err := e.KB.OwnerEdits(); err == nil && len(edits) > 0 {
 		return "the owner edited knowledge"
 	}
+	if ps, err := Passes(e.D); err == nil {
+		for _, p := range ps {
+			if p.Wake != "" && p.Wake > last.At && p.Wake <= time.Now().UTC().Format(desk.Stamp) {
+				return fmt.Sprintf("%s asked to look again: %s", p.ID, p.WakeReason)
+			}
+		}
+	}
 	if since(last.At) >= desk.Duration(e.D.Config.Review, 6*time.Hour) {
 		return "periodic review: look at the watchers' scoreboard and what is not watched yet"
 	}
@@ -223,14 +237,19 @@ func (e *Engine) input(id, trigger string) (pass.Input, int, error) {
 		switch {
 		case it.Open():
 			in.Open = append(in.Open, it)
+		case it.Status == desk.Waiting:
+			in.Waiting = append(in.Waiting, it)
 		case len(in.Recent) < 20:
 			in.Recent = append(in.Recent, it)
 		}
-		if it.Decided && it.Updated > last.At && !(len(it.Watchers) == 1 && it.Watchers[0] == "request") {
+		if it.DecidedAt > last.At && !it.FromRequest() {
 			in.Decisions = append(in.Decisions, it)
 		}
 	}
 	if in.Undigested, err = d.Undigested(); err != nil {
+		return in, 0, err
+	}
+	if in.Budget, in.Used, err = d.Budget(d.Config.Budget); err != nil {
 		return in, 0, err
 	}
 	events, err := d.Events()
@@ -321,18 +340,74 @@ func (e *Engine) apply(ctx context.Context, in pass.Input, res pass.Result, rec 
 		}
 		rec.Attached = append(rec.Attached, a.ID)
 	}
-	budget := max(1, d.Config.MaxProposals)
+	// The first proposals go to the owner while today's budget lasts; the rest wait, in the order they were filed.
+	perPass := max(1, d.Config.MaxProposals)
+	room := in.Budget - in.Used
+	if budget, used, err := d.Budget(d.Config.Budget); err == nil {
+		room = budget - used
+	}
 	for _, p := range res.Proposals {
-		if len(rec.Filed) >= budget {
-			rec.Problems = append(rec.Problems, fmt.Sprintf("proposal %q dropped: over the budget of %d per pass", p.Title, budget))
+		if len(rec.Filed)+len(rec.Waiting) >= perPass {
+			rec.Problems = append(rec.Problems, fmt.Sprintf("proposal %q dropped: over the limit of %d per pass", p.Title, perPass))
 			continue
 		}
-		it, err := d.Propose(p)
+		var it desk.Item
+		var err error
+		if room > 0 {
+			it, err = d.Propose(p)
+		} else {
+			it, err = d.ProposeWaiting(p)
+		}
 		if err != nil {
 			rec.Problems = append(rec.Problems, fmt.Sprintf("proposal %q refused: %v", p.Title, err))
 			continue
 		}
-		rec.Filed = append(rec.Filed, it.ID)
+		if room > 0 {
+			room--
+			rec.Filed = append(rec.Filed, it.ID)
+		} else {
+			rec.Waiting = append(rec.Waiting, it.ID)
+		}
+	}
+	for _, b := range res.Blames {
+		if err := d.SetBlame(b.ID, b.Blame); err != nil {
+			rec.Problems = append(rec.Problems, fmt.Sprintf("blame %s: %v", b.ID, err))
+			continue
+		}
+		rec.Blamed = append(rec.Blamed, b.ID+" "+b.Blame)
+	}
+	for _, h := range res.Held {
+		if err := d.MarkHeld(h.ID, h.Note); err != nil {
+			rec.Problems = append(rec.Problems, fmt.Sprintf("held %s: %v", h.ID, err))
+			continue
+		}
+		rec.Held = append(rec.Held, h.ID)
+	}
+	if len(res.Rank) > 0 {
+		var ids []string
+		for _, id := range res.Rank {
+			if it, err := d.Item(id); err == nil && it.Decidable() {
+				ids = append(ids, it.ID)
+			} else {
+				rec.Problems = append(rec.Problems, fmt.Sprintf("rank: %s is not waiting or open", id))
+			}
+		}
+		if err := d.SetRanks(ids); err != nil {
+			rec.Problems = append(rec.Problems, "rank: "+err.Error())
+		} else {
+			rec.Ranked = ids
+		}
+	}
+	for _, w := range res.Wakes {
+		after, err := parseAfter(w.After)
+		if err != nil {
+			rec.Problems = append(rec.Problems, fmt.Sprintf("wake %q: %v", w.After, err))
+			continue
+		}
+		at := time.Now().Add(after).UTC().Format(desk.Stamp)
+		if rec.Wake == "" || at < rec.Wake {
+			rec.Wake, rec.WakeReason = at, w.Reason
+		}
 	}
 	for _, p := range res.Watchers {
 		it, err := d.Propose(p)
@@ -366,4 +441,23 @@ func union(a, b []string) []string {
 		}
 	}
 	return out
+}
+
+// parseAfter reads a Go duration, also accepting whole days ("2d").
+func parseAfter(s string) (time.Duration, error) {
+	s = strings.TrimSpace(s)
+	if n, ok := strings.CutSuffix(s, "d"); ok {
+		var days int
+		if _, err := fmt.Sscanf(n, "%d", &days); err == nil && days > 0 && days <= 90 {
+			return time.Duration(days) * 24 * time.Hour, nil
+		}
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, err
+	}
+	if d < time.Minute || d > 90*24*time.Hour {
+		return 0, fmt.Errorf("between 1m and 90d")
+	}
+	return d, nil
 }

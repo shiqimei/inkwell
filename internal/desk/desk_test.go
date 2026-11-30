@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/shiqimei/inkwell/internal/backend"
 )
@@ -236,5 +237,73 @@ func TestRunState(t *testing.T) {
 		if got := RunState(c.t); got != c.want {
 			t.Errorf("RunState(%+v) = %s, want %s", c.t, got, c.want)
 		}
+	}
+}
+
+func TestHeldThenRecurred(t *testing.T) {
+	d, f := newDesk(t)
+	ctx := context.Background()
+	it, run, err := d.Request(ctx, "fix the list", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tm := f.terms[run.Terminal]
+	tm.Status, tm.Turn = "done", 1
+	f.terms[run.Terminal] = tm
+	if _, err := d.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.MarkHeld("P-9", ""); err == nil {
+		t.Fatal("held a missing proposal")
+	}
+	if held, _ := d.HoldQuiet(time.Hour); len(held) != 0 {
+		t.Fatalf("held too early: %v", held)
+	}
+	d.now = func() time.Time { return time.Now().Add(2 * time.Hour) }
+	held, err := d.HoldQuiet(time.Hour)
+	if err != nil || len(held) != 1 || held[0] != it.ID {
+		t.Fatalf("held = %v %v", held, err)
+	}
+	ev, _, _ := d.Emit("request", "again", "list slow again")
+	it, err = d.Attach(it.ID, []string{ev.ID})
+	if err != nil || it.Status != Recurred || !it.Decidable() {
+		t.Fatalf("after attach: %+v %v", it, err)
+	}
+	ws, _ := d.Watchers()
+	if ws[0].Score.Recurred != 1 {
+		t.Fatalf("score = %+v", ws[0].Score)
+	}
+	// A recurred proposal can be accepted again: it runs again.
+	if _, r, err := d.Decide(ctx, it.ID, true, ""); err != nil || r == nil {
+		t.Fatalf("rerun: %v %v", r, err)
+	}
+}
+
+func TestBlameSplitsRejections(t *testing.T) {
+	d, _ := newDesk(t)
+	ctx := context.Background()
+	ev, _, _ := d.Emit("request", "a", "x")
+	for i, blame := range []string{BlameWatcher, BlameProposal} {
+		it, err := d.Propose(Proposal{Events: []string{ev.ID}, Title: fmt.Sprint(i), Task: "t"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.SetBlame(it.ID, blame); err == nil {
+			t.Fatal("blamed an undecided proposal")
+		}
+		if _, _, err := d.Decide(ctx, it.ID, false, "no"); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.SetBlame(it.ID, blame); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ws, _ := d.Watchers()
+	s := ws[0].Score
+	if s.Rejected != 1 || s.BadFix != 1 {
+		t.Fatalf("score = %+v", s)
+	}
+	if rate, ok := s.Acceptance(); !ok || rate != 0 {
+		t.Fatalf("acceptance = %d %v", rate, ok)
 	}
 }

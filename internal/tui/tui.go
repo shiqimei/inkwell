@@ -39,6 +39,8 @@ type snapshot struct {
 	watchers []desk.WatcherView
 	events   []desk.Event
 	entries  []knowledge.Entry
+	budget   int
+	used     int
 	// thinking is the pass running now, here or in another process.
 	thinking string
 	screen   string // the selected run's screen
@@ -175,6 +177,7 @@ func (a *app) load(ctx context.Context, addr string) snapshot {
 	if s.entries, err = engine.Bundle(a.d).Load(); err != nil {
 		s.err = err
 	}
+	s.budget, s.used, _ = a.d.Budget(a.d.Config.Budget)
 	if t := a.eng.Thinking(); t != "" {
 		s.thinking = t
 	} else if ps, err := engine.Passes(a.d); err == nil && len(ps) > 0 && ps[len(ps)-1].Kind == "started" {
@@ -385,7 +388,7 @@ func (a *app) handleList(k key) {
 		case 'a':
 			a.decide(true)
 		case 'r':
-			if it := a.selectedItem(); it != nil && it.Open() {
+			if it := a.selectedItem(); it != nil && it.Decidable() {
 				a.rejecting, a.input, a.cursor, a.focus = it.ID, nil, 0, focusInput
 			} else {
 				a.say(true, "Select a proposed item to reject.")
@@ -463,7 +466,7 @@ func (a *app) agentNames() []string {
 
 func (a *app) decide(accept bool) {
 	it := a.selectedItem()
-	if it == nil || !it.Open() {
+	if it == nil || !it.Decidable() {
 		a.say(true, "Select a proposed item to accept.")
 		return
 	}
@@ -557,7 +560,11 @@ func statusStyle(s string) string {
 		return sCyan
 	case desk.Done, desk.RunExited, desk.Accepted:
 		return sGreen
-	case desk.Rejected, desk.RunGone:
+	case desk.Held:
+		return sGreen + sBold
+	case desk.Recurred:
+		return sYellow + sBold
+	case desk.Rejected, desk.RunGone, desk.Waiting:
 		return sDim
 	case desk.Failed, desk.RunError:
 		return sRed
@@ -616,7 +623,20 @@ func (a *app) draw() {
 	case a.engineAt != "here":
 		state = a.engineAt
 	}
-	right := fmt.Sprintf("%s · %s · %d running · %d to decide ", state, a.d.Config.Agent, running, toDecide)
+	waiting := 0
+	for _, it := range a.snap.items {
+		if it.Status == desk.Waiting {
+			waiting++
+		}
+	}
+	budget := ""
+	if a.snap.budget > 0 {
+		budget = fmt.Sprintf(" · today %d/%d", a.snap.used, a.snap.budget)
+		if waiting > 0 {
+			budget += fmt.Sprintf(" (+%d waiting)", waiting)
+		}
+	}
+	right := fmt.Sprintf("%s · %s · %d running · %d to decide%s ", state, a.d.Config.Agent, running, toDecide, budget)
 	h := newRow()
 	h.add(sBold+sAccent, " inkwell ")
 	h.add(sDim, " "+tail(home(a.d.Dir), W-h.w-textWidth(right)-2))
@@ -858,10 +878,11 @@ func (a *app) scoreText(w desk.WatcherView) string {
 	rate := "–"
 	if w.Kind == desk.KindRequest {
 		rate = "100%"
-	} else if d := s.Accepted + s.Rejected; d > 0 {
-		rate = fmt.Sprintf("%d%%", s.Accepted*100/d)
+	} else if r, ok := s.Acceptance(); ok {
+		rate = fmt.Sprintf("%d%%", r)
 	}
-	return fmt.Sprintf("%3d proposals  %3d accepted  %3d rejected  %3d open  acceptance %s", s.Proposals, s.Accepted, s.Rejected, s.Open, rate)
+	return fmt.Sprintf("acceptance %-4s  %3d proposals  %3d accepted  %3d rejected  %3d wrong fix  %3d held  %3d recurred",
+		rate, s.Proposals, s.Accepted, s.Rejected, s.BadFix, s.Held, s.Recurred)
 }
 
 func (a *app) item(id string) *desk.Item {
@@ -943,6 +964,9 @@ func (a *app) detail(W int) []string {
 			field("every", c.Watcher.Spec["every"])
 		}
 		field("note", it.Note)
+		if it.Blame != "" {
+			field("blame", it.Blame)
+		}
 	case viewRuns:
 		if i := a.sel[viewRuns]; i < len(a.snap.runs) {
 			r := &a.snap.runs[i]

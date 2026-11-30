@@ -111,10 +111,29 @@ func TestPromptHasTheEssentials(t *testing.T) {
 		Events:     []desk.Event{{ID: "E-0001", Watcher: "ci", Body: "main failed"}},
 	}
 	s := Prompt(in)
-	for _, want := range []string{"At most 3 new work proposals", "For solo devs.", "Skip nits.", "`gh run list`", "accepted 1, rejected 1",
+	for _, want := range []string{"At most 3 new work proposals", "For solo devs.", "Skip nits.", "`gh run list`", "accepted 1, rejected as not mattering 1",
 		"P-0007: Fix padding — owner's reason: one person's nit", "E-0001", "main failed", "Why this pass runs: 3 new events"} {
 		if !strings.Contains(s, want) {
 			t.Errorf("prompt lacks %q", want)
 		}
+	}
+}
+
+func TestParseLoopSections(t *testing.T) {
+	r := Parse("## Blame: P-0007 proposal\n\n## Blame: P-8 maybe\n\n## Held: P-0003 latency back under 500 ms (E-0040)\n\n## Rank: P-0009, P-0006\nP-0011\n\n## Wake: 24h\ncheck crash rate after the release\n\nNoise: -")
+	if len(r.Blames) != 1 || r.Blames[0] != (Blame{ID: "P-0007", Blame: "proposal"}) {
+		t.Fatalf("blames = %+v", r.Blames)
+	}
+	if len(r.Problems) != 1 || !strings.Contains(r.Problems[0], "P-8 maybe") {
+		t.Fatalf("problems = %v", r.Problems)
+	}
+	if len(r.Held) != 1 || r.Held[0].ID != "P-0003" || !strings.Contains(r.Held[0].Note, "E-0040") {
+		t.Fatalf("held = %+v", r.Held)
+	}
+	if strings.Join(r.Rank, ",") != "P-0009,P-0006,P-0011" {
+		t.Fatalf("rank = %v", r.Rank)
+	}
+	if len(r.Wakes) != 1 || r.Wakes[0].After != "24h" || r.Wakes[0].Reason != "check crash rate after the release" {
+		t.Fatalf("wakes = %+v", r.Wakes)
 	}
 }
