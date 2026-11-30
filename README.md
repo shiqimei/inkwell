@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.svg" width="128" alt="inkwell"></p>
+
 # inkwell
 
 Demand sensing for coding agents, on a local model.
@@ -119,6 +121,12 @@ A local server prefills slowly (oMLX on an M4 Pro: ~500 tok/s), so a cold 128k p
 - Compaction asks for the summary on the warm transcript, then carries the full proposal history (ids, status,
   owner notes) into the new transcript so deduplication and taste survive.
 - Tool results are capped (200 lines / 8 KB); long command output is saved to a file the model can page through.
+
+## Logo
+
+`assets/logo.svg` (app icon on paper), `assets/mark.svg` (the mark alone) and `assets/mark-mono.svg` (one color):
+a fountain-pen nib in ink indigo whose breather hole is an eye, writing one stroke. See it, think it through,
+write it down.
 
 ## License
 
