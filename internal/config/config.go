@@ -42,7 +42,7 @@ var DefaultModel = Model{
 	MaxOutputTokens: 16384,
 	Thinking:        "medium",
 	ToolOutput:      tools.DefaultLimits,
-	MaxTurns:        40,
+	MaxTurns:        100,
 }
 
 // Home is inkwell's global directory (~/.inkwell, or $INKWELL_HOME): config.json and metrics.jsonl.

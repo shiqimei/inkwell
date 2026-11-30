@@ -27,6 +27,19 @@ Requires an OpenAI-compatible server. Defaults: oMLX at `http://127.0.0.1:8000/v
 (`baseUrl`, `model`, `apiKey`/`apiKeyFile`, `thinking`, `compactAt`, `maxOutputTokens`, `toolOutput`, `maxTurns`)
 or with `INKWELL_BASE_URL`, `INKWELL_MODEL`, `INKWELL_API_KEY`, `INKWELL_THINKING`, `INKWELL_COMPACT_AT`.
 
+## Interactive mode
+
+`inkwell` with no command (or `inkwell chat`, or `inkwell "<first prompt>"`) is a plain inline terminal agent with
+`read` and `bash`, for direct requests in a directory. It reads `AGENTS.md` (or `CLAUDE.md`) from the working
+directory into its system prompt, keeps one session file per directory under `~/.inkwell/sessions/`, and `-c`
+continues the latest one.
+
+- Pasted text stays one request: bracketed paste is on, and only Enter outside a paste submits.
+- Esc or ctrl+c stops a running turn; ctrl+c on an empty line twice, ctrl+d or `/exit` quits. A request typed
+  while a turn runs is queued for after it.
+- It reports its state to the terminal with OSC 7501 (`state=working|idle|error:app=inkwell`), the status protocol
+  that herdr-core and Fennec read, so a scheduler sees when a turn ends.
+
 ## A desk
 
 A desk is one project's setup: a directory with two files.

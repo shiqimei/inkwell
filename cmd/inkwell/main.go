@@ -28,6 +28,7 @@ It watches a project's signals, tells demand from noise, and writes proposals
 for coding agents. You pick; they work.
 
 Usage:
+  inkwell [-c] [prompt]              Interactive agent in this directory (-c: continue)
   inkwell init [dir]                 Create inkwell.json and CHARTER.md in dir
   inkwell sense [-d dir] [-q]        Run one pass: gather new events, write proposals
   inkwell watch [-d dir] [-every 30m] Run a pass, sleep, repeat
@@ -49,7 +50,10 @@ func main() {
 }
 
 func run(args []string) error {
-	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") && args[0] != "-h" && args[0] != "--help" {
+		return chat(args)
+	}
+	if args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
 		fmt.Println(usage)
 		return nil
 	}
@@ -66,9 +70,12 @@ func run(args []string) error {
 			target = rest[0]
 		}
 		return initDesk(target)
+	case "chat":
+		return chat(rest)
 	case "sense", "watch", "list", "show", "accept", "reject":
 	default:
-		return fmt.Errorf("unknown command %q (see inkwell --help)", cmd)
+		// Anything else is the first prompt of an interactive session.
+		return chat(args)
 	}
 	if err := fs.Parse(rest); err != nil {
 		return err
