@@ -13,17 +13,20 @@ import (
 	"time"
 
 	"github.com/shiqimei/inkwell/internal/desk"
+	"github.com/shiqimei/inkwell/internal/engine"
+	"github.com/shiqimei/inkwell/internal/knowledge"
 )
 
 const (
 	viewProposals = iota
 	viewRuns
 	viewWatchers
+	viewKnowledge
 	viewEvents
 	viewCount
 )
 
-var viewNames = [viewCount]string{"Proposals", "Runs", "Watchers", "Events"}
+var viewNames = [viewCount]string{"Proposals", "Runs", "Watchers", "Knowledge", "Events"}
 
 const (
 	focusInput = iota
@@ -35,19 +38,25 @@ type snapshot struct {
 	runs     []desk.RunView
 	watchers []desk.WatcherView
 	events   []desk.Event
+	entries  []knowledge.Entry
+	// thinking is the pass running now, here or in another process.
+	thinking string
 	screen   string // the selected run's screen
 	screenOf string
 	err      error
 }
 
 type app struct {
-	d     *desk.Desk
-	t     *term
-	rows  int
-	cols  int
-	view  int
-	focus int
-	sel   [viewCount]int
+	d   *desk.Desk
+	t   *term
+	eng *engine.Engine
+	// engineAt says where the engine runs: "here", "elsewhere" (inkwell serve), or an error.
+	engineAt string
+	rows     int
+	cols     int
+	view     int
+	focus    int
+	sel      [viewCount]int
 
 	input  []rune
 	cursor int
@@ -76,8 +85,12 @@ func Run(d *desk.Desk) error {
 		}
 	}()
 
-	a := &app{d: d, t: t}
+	a := &app{d: d, t: t, eng: engine.New(d), engineAt: "here"}
 	a.rows, a.cols = size()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	engineDone := make(chan error, 1)
+	go func() { engineDone <- a.eng.Run(ctx) }()
 	a.snap = a.load(context.Background(), "")
 
 	winch := make(chan os.Signal, 1)
@@ -126,6 +139,12 @@ func Run(d *desk.Desk) error {
 		case <-winch:
 			a.rows, a.cols = size()
 			os.Stdout.WriteString("\x1b[2J")
+		case err := <-engineDone:
+			if err == engine.ErrElsewhere {
+				a.engineAt = "elsewhere"
+			} else if err != nil {
+				a.engineAt = "error: " + err.Error()
+			}
 		case <-tick.C:
 			refresh()
 		}
@@ -153,6 +172,14 @@ func (a *app) load(ctx context.Context, addr string) snapshot {
 	for i := len(events) - 1; i >= 0; i-- {
 		s.events = append(s.events, events[i])
 	}
+	if s.entries, err = engine.Bundle(a.d).Load(); err != nil {
+		s.err = err
+	}
+	if t := a.eng.Thinking(); t != "" {
+		s.thinking = t
+	} else if ps, err := engine.Passes(a.d); err == nil && len(ps) > 0 && ps[len(ps)-1].Kind == "started" {
+		s.thinking = ps[len(ps)-1].ID
+	}
 	if addr != "" {
 		if screen, err := a.d.Backend.Screen(ctx, addr, 200); err == nil {
 			s.screen, s.screenOf = screen, addr
@@ -169,6 +196,8 @@ func (a *app) count(view int) int {
 		return len(a.snap.runs)
 	case viewWatchers:
 		return len(a.snap.watchers)
+	case viewKnowledge:
+		return len(a.snap.entries)
 	case viewEvents:
 		return len(a.snap.events)
 	}
@@ -351,12 +380,12 @@ func (a *app) handleList(k key) {
 			a.move(-1)
 		case 'j':
 			a.move(1)
-		case '1', '2', '3', '4':
+		case '1', '2', '3', '4', '5':
 			a.view = int(k.r - '1')
 		case 'a':
 			a.decide(true)
 		case 'r':
-			if it := a.selectedItem(); it != nil && it.Status == desk.Proposed {
+			if it := a.selectedItem(); it != nil && it.Open() {
 				a.rejecting, a.input, a.cursor, a.focus = it.ID, nil, 0, focusInput
 			} else {
 				a.say(true, "Select a proposed item to reject.")
@@ -434,7 +463,7 @@ func (a *app) agentNames() []string {
 
 func (a *app) decide(accept bool) {
 	it := a.selectedItem()
-	if it == nil || it.Status != desk.Proposed {
+	if it == nil || !it.Open() {
 		a.say(true, "Select a proposed item to accept.")
 		return
 	}
@@ -570,11 +599,20 @@ func (a *app) draw() {
 		}
 	}
 	for _, it := range a.snap.items {
-		if it.Status == desk.Proposed {
+		if it.Open() {
 			toDecide++
 		}
 	}
-	right := fmt.Sprintf("%s · %d running · %d to decide ", a.d.Config.Agent, running, toDecide)
+	state := "watching"
+	switch {
+	case a.snap.thinking != "":
+		state = "thinking (" + a.snap.thinking + ")"
+	case a.engineAt == "elsewhere":
+		state = "engine in another process"
+	case a.engineAt != "here":
+		state = a.engineAt
+	}
+	right := fmt.Sprintf("%s · %s · %d running · %d to decide ", state, a.d.Config.Agent, running, toDecide)
 	h := newRow()
 	h.add(sBold+sAccent, " inkwell ")
 	h.add(sDim, " "+tail(home(a.d.Dir), W-h.w-textWidth(right)-2))
@@ -725,6 +763,8 @@ func (a *app) empty() string {
 		return "  No runs yet."
 	case viewEvents:
 		return "  No events yet."
+	case viewKnowledge:
+		return "  No knowledge yet. Passes write it; you can edit the files too."
 	}
 	return ""
 }
@@ -775,6 +815,19 @@ func (a *app) listRows(W int) []string {
 			r.add(base+sDim, pad(w.Kind, 9))
 			r.add(base+statusStyle(w.Status), pad(w.Status, 8))
 			r.add(base, a.scoreText(w))
+			r.pad(base)
+			out = append(out, r.String())
+		}
+	case viewKnowledge:
+		for i, e := range a.snap.entries {
+			r, base := mark(i)
+			style := base
+			if !e.Active() {
+				style = base + sDim
+			}
+			r.add(base+sCyan, " "+pad(e.Type, 9))
+			r.add(style+sBold, pad(e.ID, 26)+" ")
+			r.add(style, e.Title)
 			r.pad(base)
 			out = append(out, r.String())
 		}
@@ -875,6 +928,12 @@ func (a *app) detail(W int) []string {
 		field("why", it.Why)
 		field("task", it.Task)
 		field("check", it.Check)
+		if c := it.Change; c != nil {
+			field("watcher", c.Action+" "+c.Watcher.ID+" ("+c.Watcher.Kind+")")
+			field("purpose", c.Watcher.Purpose)
+			field("command", c.Watcher.Spec["command"])
+			field("every", c.Watcher.Spec["every"])
+		}
 		field("note", it.Note)
 	case viewRuns:
 		if i := a.sel[viewRuns]; i < len(a.snap.runs) {
@@ -894,6 +953,17 @@ func (a *app) detail(W int) []string {
 			for k, v := range w.Spec {
 				field(k, v)
 			}
+		}
+	case viewKnowledge:
+		if i := a.sel[viewKnowledge]; i < len(a.snap.entries) {
+			e := a.snap.entries[i]
+			out = append(out, sBold+e.Title+sReset+sDim+"  "+e.ID+".md · "+e.Type+" · "+e.Updated+sReset)
+			field("about", e.Description)
+			field("sources", strings.Join(e.Sources, ", "))
+			if !e.Active() {
+				field("status", e.Status)
+			}
+			add(e.Body)
 		}
 	case viewEvents:
 		if i := a.sel[viewEvents]; i < len(a.snap.events) {

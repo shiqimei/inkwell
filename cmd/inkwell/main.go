@@ -9,10 +9,15 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 
 	"github.com/shiqimei/inkwell/internal/backend"
 	"github.com/shiqimei/inkwell/internal/desk"
+	"github.com/shiqimei/inkwell/internal/engine"
+	"github.com/shiqimei/inkwell/internal/knowledge"
+	"github.com/shiqimei/inkwell/internal/store"
 	"github.com/shiqimei/inkwell/internal/tui"
 )
 
@@ -28,7 +33,13 @@ Usage:
   inkwell accept [-d dir] <id> [note]
   inkwell reject [-d dir] <id> <reason>
   inkwell runs [-d dir]                    runs and their state
+  inkwell serve [-d dir]                   run the watchers and passes without the TUI
+  inkwell pass [-d dir] [reason]           think once now and print what it did
+  inkwell passes [-d dir]                  past passes
   inkwell watchers [-d dir]                watchers with their scoreboard
+  inkwell watcher add [-d dir] -kind poll -command C [-every 10m] -purpose P <id>
+  inkwell watcher retire [-d dir] <id>
+  inkwell knowledge [-d dir] [id]          knowledge entries, or one entry
   inkwell events [-d dir]
   inkwell emit [-d dir] [-key K] <watcher> <text>
   inkwell attach [-d dir] <run>            take over a run's terminal (ctrl+\ detaches)
@@ -68,9 +79,19 @@ func run(args []string) error {
 	task := fs.String("task", "", "proposal task")
 	why := fs.String("why", "", "why it matters")
 	check := fs.String("check", "", "how we will know it worked")
+	kind := fs.String("kind", "", "watcher kind: poll, stream or ingest")
+	command := fs.String("command", "", "watcher command")
+	every := fs.String("every", "", "poll interval")
+	purpose := fs.String("purpose", "", "what the watcher is for")
+	token := fs.String("token", "", "ingest watcher bearer token")
 	var events multi
 	fs.Var(&events, "event", "event the proposal cites (repeatable)")
 	showVersion := fs.Bool("version", false, "print the version")
+	// "inkwell watcher add -kind poll ... <id>": the subcommand comes before the flags.
+	sub := ""
+	if cmd == "watcher" && len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub, args = args[0], args[1:]
+	}
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -79,6 +100,9 @@ func run(args []string) error {
 		return nil
 	}
 	rest := fs.Args()
+	if sub != "" {
+		rest = append([]string{sub}, rest...)
+	}
 	ctx := context.Background()
 
 	switch cmd {
@@ -173,6 +197,83 @@ func run(args []string) error {
 		}
 		for _, r := range runs {
 			fmt.Printf("%s  %-8s %-7s %-6s %s  %s\n", r.ID, r.State, r.Agent, r.Terminal, r.Proposal, r.Started)
+		}
+	case "serve":
+		e := engine.New(d)
+		fmt.Fprintf(os.Stderr, "inkwell: serving %s (log: %s)\n", d.Dir, d.StatePath("engine.log"))
+		ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return e.Run(ctx)
+	case "pass":
+		release, err := store.TryLock(d.StatePath("engine.lock"))
+		if err != nil {
+			return fmt.Errorf("%w: the running engine thinks on its own", engine.ErrElsewhere)
+		}
+		defer release()
+		reason := strings.Join(rest, " ")
+		if reason == "" {
+			reason = "the owner asked for a pass"
+		}
+		rec, err := engine.New(d).Pass(ctx, reason)
+		if err != nil {
+			return err
+		}
+		return printJSON(rec)
+	case "passes":
+		ps, err := engine.Passes(d)
+		if err != nil {
+			return err
+		}
+		for _, p := range ps {
+			status := p.Status
+			if p.Kind == "started" {
+				status = "running"
+			}
+			fmt.Printf("%s  %s  %-7s filed %v watchers %v knowledge %v digested %v  %s\n", p.ID, p.At, status, p.Filed, p.Watchers, p.Knowledge, p.Digested, p.Trigger)
+			for _, pr := range p.Problems {
+				fmt.Printf("    problem: %s\n", pr)
+			}
+		}
+	case "watcher":
+		if len(rest) < 2 {
+			return fmt.Errorf("usage: inkwell watcher add|retire [flags] <id>")
+		}
+		switch rest[0] {
+		case "add":
+			spec := map[string]string{}
+			for k, v := range map[string]string{"command": *command, "every": *every, "token": *token} {
+				if v != "" {
+					spec[k] = v
+				}
+			}
+			if err := d.AddWatcher(desk.Watcher{ID: rest[1], Kind: *kind, Spec: spec, Purpose: *purpose}); err != nil {
+				return err
+			}
+			fmt.Println("added", rest[1])
+		case "retire":
+			if err := d.SetWatcherStatus(rest[1], desk.WatcherRetired); err != nil {
+				return err
+			}
+			fmt.Println("retired", rest[1])
+		default:
+			return fmt.Errorf("usage: inkwell watcher add|retire [flags] <id>")
+		}
+	case "knowledge":
+		kb := engine.Bundle(d)
+		if len(rest) == 1 {
+			e, ok := kb.Get(rest[0])
+			if !ok {
+				return fmt.Errorf("no entry %s", rest[0])
+			}
+			fmt.Print(knowledge.Render(e))
+			return nil
+		}
+		entries, err := kb.Load()
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			fmt.Printf("%-9s %-30s %s\n", e.Type, e.ID, e.Title)
 		}
 	case "watchers":
 		ws, err := d.Watchers()

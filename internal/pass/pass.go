@@ -1,0 +1,361 @@
+// Package pass is inkwell's thinking step: it builds the prompt for one pass from the desk's files (new events,
+// watchers and their scores, open proposals, decisions, knowledge) and parses the answer into actions. The pass runs
+// on an agent CLI that starts fresh each time, so everything it should know is in the prompt or in files it can
+// read: state lives in files, not in a transcript.
+package pass
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+
+	"github.com/shiqimei/inkwell/internal/desk"
+	"github.com/shiqimei/inkwell/internal/knowledge"
+)
+
+// Input is everything one pass looks at.
+type Input struct {
+	ID           string
+	Trigger      string
+	Desk         string
+	Workdir      string
+	KnowledgeDir string
+	Charter      []knowledge.Entry
+	Taste        []knowledge.Entry
+	// Index lists the other active entries; the pass reads the ones it needs.
+	Index      []knowledge.Entry
+	OwnerEdits []knowledge.Entry
+	Watchers   []desk.WatcherView
+	Open       []desk.Item
+	Recent     []desk.Item
+	Decisions  []desk.Item
+	Undigested []desk.Item
+	Events     []desk.Event
+	// OlderEvents counts new events left out of the prompt (the oldest ones).
+	OlderEvents  int
+	Feedback     []string
+	MaxProposals int
+}
+
+// Attach adds events to an existing proposal.
+type Attach struct {
+	ID     string
+	Events []string
+}
+
+// Skip digests a rejection without writing knowledge.
+type Skip struct {
+	ID     string
+	Reason string
+}
+
+// Result is a parsed answer.
+type Result struct {
+	Proposals []desk.Proposal
+	Attach    []Attach
+	Watchers  []desk.Proposal
+	Knowledge []knowledge.Entry
+	Skips     []Skip
+	Noise     string
+	// Problems are sections that could not be used, with why; the next pass is told about them.
+	Problems []string
+}
+
+const rules = `You are inkwell, the demand desk of a software project. You do not do the work: coding agents do, after the
+owner accepts. Your job is to see what the project needs, think it through, and write it down as proposals the owner
+can accept or reject at a glance. You also decide what to watch: you propose watchers, and you keep knowledge.
+
+How to work:
+- No signal, no proposal. A work proposal cites the events that triggered it by id (E-0012). Most events are noise.
+- Few and good. At most %d new work proposals this pass, ranked by what matters most under the charter. Merge events
+  about the same need into one proposal. If an open or done proposal already covers it, attach the events to it
+  instead of filing a new one; attaching to a done proposal reopens it as recurred.
+- Investigate before proposing when it is cheap: read the code, the log, the issue (read-only; change nothing).
+  A proposal you have not checked hands the thinking back to the owner.
+- Each work proposal says how we will know it worked (Check): which watcher would show it, and what change counts.
+- Watchers decide what you can see. Judge them by their scoreboard: a watcher whose proposals get rejected as "doesn't
+  matter" should be tuned or retired; a kind of problem you cannot see at all deserves a new watcher. A watcher is a
+  shell command that runs unattended, so every create, tune or retire is a proposal the owner approves. A poll command
+  prints one event per line; inkwell only shows lines it has not seen before, so printing the same list every time is
+  fine. Keep commands read-only and cheap.
+- Knowledge is the project's goal, taste and memory. Write an entry when you learn something a later pass should
+  know. Every rejection listed under "Rejections to digest" must become a Taste entry (or an update to one) that
+  names the proposal id, or a Skip with the reason nothing needs recording. Writing an existing id replaces that entry;
+  keep each entry to one concept and under 4 KB. Never write the Charter: it is the owner's.
+
+Answer only with these sections, any number of each, then one closing line "Noise: <what you set aside>".
+
+## Proposal: <short imperative title>
+Events: E-0012, E-0013
+Why: <who is affected and why it matters under the charter, 1-3 sentences>
+Task: <what a coding agent should do: where, what, how to verify; 2-6 sentences>
+Check: <which watcher shows it worked, and what change counts>
+
+## Attach: P-0004
+Events: E-0020
+
+## Watcher: create <id>
+Kind: poll
+Command: <shell command, run in the project directory>
+Every: 30m
+Purpose: <what it watches, one sentence>
+Why: <why we need it now; cite events or the scoreboard>
+
+## Watcher: tune <id>
+(same fields as create, the full new definition)
+
+## Watcher: retire <id>
+Why: <reason>
+
+## Knowledge: <id, e.g. taste/no-ui-nits>
+---
+type: Taste
+title: <title>
+description: <one line>
+tags: [a, b]
+---
+<body>
+
+## Skip: P-0007
+<why this rejection needs no knowledge entry>
+
+If nothing meets the bar, write no proposals; still digest rejections, and still end with the Noise line.`
+
+// Prompt renders the input.
+func Prompt(in Input) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, rules, max(1, in.MaxProposals))
+	fmt.Fprintf(&b, "\n\n# Pass %s\n\nWhy this pass runs: %s\n", in.ID, in.Trigger)
+	fmt.Fprintf(&b, "Project directory (your working directory): %s\nKnowledge bundle: %s (read entries from the index as needed)\n", in.Workdir, in.KnowledgeDir)
+
+	b.WriteString("\n## Charter\n\n")
+	if len(in.Charter) == 0 {
+		b.WriteString("(none yet: work from the project itself, and say in Noise that a charter would help)\n")
+	}
+	for _, e := range in.Charter {
+		b.WriteString(strings.TrimSpace(e.Body) + "\n")
+	}
+	if len(in.Taste) > 0 {
+		b.WriteString("\n## Taste (learned from the owner's decisions)\n")
+		for _, e := range in.Taste {
+			fmt.Fprintf(&b, "\n### %s: %s\n%s\n", e.ID, e.Title, strings.TrimSpace(e.Body))
+		}
+	}
+	if len(in.Index) > 0 {
+		b.WriteString("\n## Other knowledge (index)\n\n")
+		for _, e := range in.Index {
+			fmt.Fprintf(&b, "- %s (%s): %s — %s\n", e.ID, e.Type, e.Title, e.Description)
+		}
+	}
+	if len(in.OwnerEdits) > 0 {
+		b.WriteString("\n## The owner edited knowledge by hand (strongest signal of taste; follow it)\n")
+		for _, e := range in.OwnerEdits {
+			body := e.Body
+			if len(body) > 2000 {
+				body = body[:2000] + "\n[…]"
+			}
+			fmt.Fprintf(&b, "\n### %s (%s): %s\n%s\n", e.ID, e.Type, e.Title, body)
+		}
+	}
+
+	b.WriteString("\n## Watchers and their scoreboard\n\n")
+	for _, w := range in.Watchers {
+		s := w.Score
+		fmt.Fprintf(&b, "- %s [%s, %s, by %s]: %s", w.ID, w.Kind, w.Status, w.By, w.Purpose)
+		if cmd := w.Spec["command"]; cmd != "" {
+			fmt.Fprintf(&b, " Command: `%s`", cmd)
+			if every := w.Spec["every"]; every != "" {
+				fmt.Fprintf(&b, " every %s", every)
+			}
+			b.WriteString(".")
+		}
+		fmt.Fprintf(&b, " Proposals %d: accepted %d, rejected %d, open %d.\n", s.Proposals, s.Accepted, s.Rejected, s.Open)
+	}
+
+	item := func(it desk.Item) {
+		fmt.Fprintf(&b, "- %s [%s] %s (from %s; events %s)", it.ID, it.Status, it.Title, strings.Join(it.Watchers, ", "), strings.Join(it.Events, ", "))
+		if it.Note != "" {
+			fmt.Fprintf(&b, " — owner: %s", it.Note)
+		}
+		b.WriteString("\n")
+	}
+	if len(in.Open) > 0 {
+		b.WriteString("\n## Open proposals (waiting for the owner)\n\n")
+		for _, it := range in.Open {
+			item(it)
+		}
+	}
+	if len(in.Recent) > 0 {
+		b.WriteString("\n## Recent proposals (decided, running or done)\n\n")
+		for _, it := range in.Recent {
+			item(it)
+		}
+	}
+	if len(in.Decisions) > 0 {
+		b.WriteString("\n## Owner decisions since the last pass\n\n")
+		for _, it := range in.Decisions {
+			item(it)
+		}
+	}
+	if len(in.Undigested) > 0 {
+		b.WriteString("\n## Rejections to digest (each needs a Taste entry naming it, or a Skip)\n\n")
+		for _, it := range in.Undigested {
+			fmt.Fprintf(&b, "- %s: %s — owner's reason: %s\n", it.ID, it.Title, it.Note)
+		}
+	}
+	if len(in.Feedback) > 0 {
+		b.WriteString("\n## Problems with your last pass (fix them this time)\n\n")
+		for _, f := range in.Feedback {
+			fmt.Fprintf(&b, "- %s\n", f)
+		}
+	}
+
+	b.WriteString("\n## New events\n\n")
+	if in.OlderEvents > 0 {
+		fmt.Fprintf(&b, "(%d older new events left out; the ones below are the newest)\n", in.OlderEvents)
+	}
+	if len(in.Events) == 0 {
+		b.WriteString("(none: this pass is a review of watchers, decisions and knowledge)\n")
+	}
+	for _, e := range in.Events {
+		body := strings.ReplaceAll(e.Body, "\n", " ⏎ ")
+		if len(body) > 500 {
+			body = body[:500] + " […]"
+		}
+		fmt.Fprintf(&b, "- %s %s %s: %s\n", e.ID, e.At, e.Watcher, body)
+	}
+	return b.String()
+}
+
+var (
+	headingRE = regexp.MustCompile(`(?i)^#{2,3}\s*(proposal|attach|watcher|knowledge|skip)\s*[:：]\s*(.*)$`)
+	fieldRE   = regexp.MustCompile(`(?i)^\s*(?:[-*]\s*)?\**(events|why|task|check|agent|kind|command|every|purpose|token)\**\s*[:：]\**\s*(.*)$`)
+	eventRE   = regexp.MustCompile(`(?i)\bE-?(\d{1,6})\b`)
+	idRE      = regexp.MustCompile(`(?i)\bP-?(\d{1,6})\b`)
+	noiseRE   = regexp.MustCompile(`(?i)^\s*\**noise\**\s*[:：]\s*(.*)$`)
+)
+
+type section struct {
+	kind  string
+	arg   string
+	lines []string
+}
+
+// Parse reads an answer. Sections are only split at the five known headings, so a knowledge body may contain its own
+// markdown headings. The closing "Noise:" line ends whatever section it follows.
+func Parse(answer string) Result {
+	var res Result
+	var secs []section
+	var cur *section
+	for _, line := range strings.Split(strings.ReplaceAll(answer, "\r\n", "\n"), "\n") {
+		if m := headingRE.FindStringSubmatch(line); m != nil {
+			secs = append(secs, section{kind: strings.ToLower(m[1]), arg: strings.Trim(strings.TrimSpace(m[2]), "`*")})
+			cur = &secs[len(secs)-1]
+			continue
+		}
+		if m := noiseRE.FindStringSubmatch(line); m != nil {
+			res.Noise = strings.TrimSpace(m[1])
+			cur = nil
+			continue
+		}
+		if cur != nil {
+			cur.lines = append(cur.lines, line)
+		}
+	}
+	for _, s := range secs {
+		switch s.kind {
+		case "proposal":
+			f := fields(s.lines)
+			p := desk.Proposal{Kind: desk.ProposalWork, Title: s.arg, Events: eventIDs(f["events"]), Why: f["why"], Task: f["task"], Check: f["check"], Agent: f["agent"]}
+			switch {
+			case p.Title == "":
+				res.Problems = append(res.Problems, "a proposal had no title")
+			case len(p.Events) == 0:
+				res.Problems = append(res.Problems, fmt.Sprintf("proposal %q cited no events (no signal, no proposal)", p.Title))
+			case p.Task == "":
+				res.Problems = append(res.Problems, fmt.Sprintf("proposal %q had no task", p.Title))
+			default:
+				res.Proposals = append(res.Proposals, p)
+			}
+		case "attach":
+			ids := idRE.FindStringSubmatch(s.arg)
+			ev := eventIDs(fields(s.lines)["events"])
+			if ids == nil || len(ev) == 0 {
+				res.Problems = append(res.Problems, fmt.Sprintf("attach %q needs a proposal id and events", s.arg))
+				continue
+			}
+			res.Attach = append(res.Attach, Attach{ID: desk.NormalizeID("P", ids[1]), Events: ev})
+		case "watcher":
+			action, id, _ := strings.Cut(strings.TrimSpace(s.arg), " ")
+			action, id = strings.ToLower(action), strings.Trim(strings.TrimSpace(id), "`")
+			f := fields(s.lines)
+			w := desk.Watcher{ID: id, Kind: strings.ToLower(f["kind"]), Purpose: f["purpose"], Spec: map[string]string{}}
+			for _, k := range []string{"command", "every", "token"} {
+				if v := strings.Trim(f[k], "`"); v != "" {
+					w.Spec[k] = v
+				}
+			}
+			res.Watchers = append(res.Watchers, desk.Proposal{Kind: desk.ProposalWatcher, Why: f["why"], Events: eventIDs(f["events"] + " " + f["why"]),
+				Change: &desk.WatcherChange{Action: action, Watcher: w}})
+		case "knowledge":
+			text := strings.TrimSpace(strings.Join(s.lines, "\n"))
+			text = strings.TrimPrefix(text, "```markdown")
+			text = strings.TrimPrefix(text, "```md")
+			text = strings.TrimSuffix(strings.TrimPrefix(text, "```"), "```")
+			text = strings.TrimSpace(text)
+			if !strings.HasPrefix(text, "---") {
+				res.Problems = append(res.Problems, fmt.Sprintf("knowledge %s had no front matter", s.arg))
+				continue
+			}
+			res.Knowledge = append(res.Knowledge, knowledge.Parse(strings.TrimSuffix(s.arg, ".md"), []byte(text)))
+		case "skip":
+			ids := idRE.FindStringSubmatch(s.arg)
+			if ids == nil {
+				res.Problems = append(res.Problems, fmt.Sprintf("skip %q names no proposal", s.arg))
+				continue
+			}
+			reason := strings.TrimSpace(strings.TrimPrefix(s.arg, ids[0]) + " " + strings.Join(s.lines, " "))
+			res.Skips = append(res.Skips, Skip{ID: desk.NormalizeID("P", ids[1]), Reason: strings.Trim(reason, " :—-")})
+		}
+	}
+	return res
+}
+
+// fields reads "Name: value" lines; a value runs on over following lines until the next field.
+func fields(lines []string) map[string]string {
+	out := map[string]string{}
+	key := ""
+	for _, line := range lines {
+		if m := fieldRE.FindStringSubmatch(line); m != nil {
+			key = strings.ToLower(m[1])
+			out[key] = strings.TrimSpace(m[2])
+			continue
+		}
+		if key != "" && strings.TrimSpace(line) != "" {
+			out[key] = strings.TrimSpace(out[key] + "\n" + line)
+		}
+	}
+	return out
+}
+
+func eventIDs(s string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, m := range eventRE.FindAllStringSubmatch(s, -1) {
+		id := desk.NormalizeID("E", m[1])
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// Mentions returns the proposal ids a text names.
+func Mentions(text string) []string {
+	var out []string
+	for _, m := range idRE.FindAllStringSubmatch(text, -1) {
+		out = append(out, desk.NormalizeID("P", m[1]))
+	}
+	return out
+}

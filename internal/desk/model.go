@@ -57,7 +57,29 @@ const (
 	Running  = "running"
 	Done     = "done"
 	Failed   = "failed"
+	// Recurred is a done proposal whose problem came back: new events were attached to it. It is open again.
+	Recurred = "recurred"
 )
+
+// Watcher statuses.
+const (
+	WatcherTrial   = "trial"
+	WatcherActive  = "active"
+	WatcherRetired = "retired"
+)
+
+// Watcher change actions, carried by watcher proposals.
+const (
+	ChangeCreate = "create"
+	ChangeTune   = "tune"
+	ChangeRetire = "retire"
+)
+
+// WatcherChange is what a watcher proposal does when accepted.
+type WatcherChange struct {
+	Action  string  `json:"action"`
+	Watcher Watcher `json:"watcher"`
+}
 
 // Proposal is a piece of work the owner can decide on at a glance and an agent can start on.
 type Proposal struct {
@@ -71,17 +93,25 @@ type Proposal struct {
 	Check    string   `json:"check,omitempty"`
 	// Agent names the backend agent to run it on; empty means the desk default.
 	Agent string `json:"agent,omitempty"`
+	// Change is set on watcher proposals.
+	Change *WatcherChange `json:"change,omitempty"`
 }
 
 type proposalRecord struct {
-	Kind     string    `json:"kind"` // "proposed" or "status"
+	Kind     string    `json:"kind"` // "proposed", "status" or "attached"
 	At       string    `json:"at"`
 	Proposal *Proposal `json:"proposal,omitempty"`
 	ID       string    `json:"id,omitempty"`
 	Status   string    `json:"status,omitempty"`
 	Note     string    `json:"note,omitempty"`
 	By       string    `json:"by,omitempty"`
+	// Events and Watchers are set on "attached": more signal for the same proposal.
+	Events   []string `json:"events,omitempty"`
+	Watchers []string `json:"watchers,omitempty"`
 }
+
+// Open reports whether the owner can still decide on the item.
+func (it Item) Open() bool { return it.Status == Proposed || it.Status == Recurred }
 
 // Item is a proposal with where it stands now.
 type Item struct {

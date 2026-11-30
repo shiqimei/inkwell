@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -28,6 +29,20 @@ type Config struct {
 	Agent string `json:"agent"`
 	// Workdir is where runs start, relative to the desk. Default: the desk itself.
 	Workdir string `json:"workdir,omitempty"`
+	// Thinker is the command for inkwell's own passes: it reads the prompt on stdin and prints the answer. It should
+	// not change files.
+	Thinker []string `json:"thinker,omitempty"`
+	// Knowledge is the OKF bundle directory, relative to the desk. Default: knowledge.
+	Knowledge string `json:"knowledge,omitempty"`
+	// Listen is the address for ingest watchers (POST /v1/ingest/<watcher>), e.g. 127.0.0.1:7714. Empty: off.
+	Listen string `json:"listen,omitempty"`
+	// Debounce is how long events must be quiet before a pass; MaxWait caps the wait; Review is how often a pass
+	// runs with no new events, to look at the watchers. Go durations.
+	Debounce string `json:"debounce,omitempty"`
+	MaxWait  string `json:"maxWait,omitempty"`
+	Review   string `json:"review,omitempty"`
+	// MaxProposals caps the work proposals one pass may file.
+	MaxProposals int `json:"maxProposals,omitempty"`
 }
 
 // DefaultConfig is what init writes and what a missing inkwell.json means.
@@ -37,7 +52,13 @@ func DefaultConfig() Config {
 			"claude": {"claude"},
 			"codex":  {"codex"},
 		},
-		Agent: "claude",
+		Agent:        "claude",
+		Thinker:      []string{"claude", "-p", "--permission-mode", "plan"},
+		Knowledge:    "knowledge",
+		Debounce:     "30s",
+		MaxWait:      "5m",
+		Review:       "6h",
+		MaxProposals: 5,
 	}
 }
 
@@ -72,6 +93,27 @@ func Open(dir string, b backend.Backend) (*Desk, error) {
 			cfg.Agent = c.Agent
 		}
 		cfg.Workdir = c.Workdir
+		if len(c.Thinker) > 0 {
+			cfg.Thinker = c.Thinker
+		}
+		if c.Knowledge != "" {
+			cfg.Knowledge = c.Knowledge
+		}
+		cfg.Listen = c.Listen
+		for _, kv := range []struct {
+			dst *string
+			v   string
+		}{{&cfg.Debounce, c.Debounce}, {&cfg.MaxWait, c.MaxWait}, {&cfg.Review, c.Review}} {
+			if kv.v != "" {
+				if _, err := time.ParseDuration(kv.v); err != nil {
+					return nil, fmt.Errorf("inkwell.json: %w", err)
+				}
+				*kv.dst = kv.v
+			}
+		}
+		if c.MaxProposals > 0 {
+			cfg.MaxProposals = c.MaxProposals
+		}
 	case !errors.Is(err, os.ErrNotExist):
 		return nil, err
 	}
@@ -127,7 +169,29 @@ What we won't do:
 
 func (d *Desk) state(name string) string { return filepath.Join(d.Dir, ".inkwell", name) }
 
-func (d *Desk) stamp() string { return d.now().UTC().Format(time.RFC3339) }
+// StatePath is a file under the desk's .inkwell directory.
+func (d *Desk) StatePath(name string) string { return d.state(name) }
+
+// KnowledgeDir is the OKF bundle directory.
+func (d *Desk) KnowledgeDir() string {
+	if filepath.IsAbs(d.Config.Knowledge) {
+		return d.Config.Knowledge
+	}
+	return filepath.Join(d.Dir, d.Config.Knowledge)
+}
+
+// Duration reads one of the config's durations, falling back to def.
+func Duration(s string, def time.Duration) time.Duration {
+	if v, err := time.ParseDuration(s); err == nil && v > 0 {
+		return v
+	}
+	return def
+}
+
+// Stamp is the time format of every record: RFC 3339 with fixed-width milliseconds, so stamps compare as strings.
+const Stamp = "2006-01-02T15:04:05.000Z07:00"
+
+func (d *Desk) stamp() string { return d.now().UTC().Format(Stamp) }
 
 func (d *Desk) lock() (func(), error) { return store.Lock(filepath.Join(d.Dir, ".inkwell")) }
 
@@ -265,6 +329,12 @@ func (d *Desk) Items() ([]Item, error) {
 				index[r.Proposal.ID] = len(items)
 				items = append(items, Item{Proposal: *r.Proposal, Status: Proposed, Created: r.At, Updated: r.At})
 			}
+		case "attached":
+			if i, ok := index[r.ID]; ok {
+				items[i].Events = union(items[i].Events, r.Events)
+				items[i].Watchers = union(items[i].Watchers, r.Watchers)
+				items[i].Updated = r.At
+			}
 		case "status":
 			i, ok := index[r.ID]
 			if !ok {
@@ -338,16 +408,34 @@ func (d *Desk) file(p Proposal) (Proposal, error) {
 
 // Propose files a proposal for the owner to decide. It must cite at least one existing event: no signal, no proposal.
 func (d *Desk) Propose(p Proposal) (Item, error) {
-	if len(p.Events) == 0 {
-		return Item{}, errors.New("a proposal must cite at least one event")
-	}
-	if strings.TrimSpace(p.Title) == "" || strings.TrimSpace(p.Task) == "" {
-		return Item{}, errors.New("a proposal needs a title and a task")
-	}
 	if p.Kind == "" {
 		p.Kind = ProposalWork
 	}
-	if p.Kind != ProposalWork && p.Kind != ProposalWatcher {
+	switch p.Kind {
+	case ProposalWork:
+		if len(p.Events) == 0 {
+			return Item{}, errors.New("no signal, no proposal: cite at least one event")
+		}
+		if strings.TrimSpace(p.Title) == "" || strings.TrimSpace(p.Task) == "" {
+			return Item{}, errors.New("a proposal needs a title and a task")
+		}
+	case ProposalWatcher:
+		if p.Change == nil {
+			return Item{}, errors.New("a watcher proposal needs a change")
+		}
+		if strings.TrimSpace(p.Why) == "" {
+			return Item{}, errors.New("a watcher proposal needs a why")
+		}
+		if err := d.checkChange(*p.Change); err != nil {
+			return Item{}, err
+		}
+		if p.Title == "" {
+			p.Title = fmt.Sprintf("%s watcher %s", strings.ToUpper(p.Change.Action[:1])+p.Change.Action[1:], p.Change.Watcher.ID)
+		}
+		if p.Task == "" {
+			p.Task = describeChange(*p.Change)
+		}
+	default:
 		return Item{}, fmt.Errorf("unknown proposal kind %q", p.Kind)
 	}
 	if p.Agent != "" {
@@ -443,7 +531,7 @@ func (d *Desk) Decide(ctx context.Context, id string, accept bool, note string) 
 	if err != nil {
 		return Item{}, nil, err
 	}
-	if it.Status != Proposed {
+	if !it.Open() {
 		return it, nil, fmt.Errorf("%s is already %s", it.ID, it.Status)
 	}
 	note = strings.TrimSpace(note)
@@ -462,8 +550,21 @@ func (d *Desk) Decide(ctx context.Context, id string, accept bool, note string) 
 	}
 	it, _ = d.Item(it.ID)
 	if it.Kind == ProposalWatcher {
-		// Watcher proposals change the watcher set; that arrives with the sensing milestone.
-		return it, nil, nil
+		if err := d.applyChange(*it.Change); err != nil {
+			_ = d.setStatus(it.ID, Failed, err.Error(), "inkwell")
+			return it, nil, err
+		}
+		if err := d.setStatus(it.ID, Done, "", "inkwell"); err != nil {
+			return it, nil, err
+		}
+		it, err = d.Item(it.ID)
+		return it, nil, err
+	}
+	// A trial watcher whose proposal was accepted has earned its place.
+	for _, id := range it.Watchers {
+		if w, ok := d.watcher(id); ok && w.Status == WatcherTrial {
+			_ = d.SetWatcherStatus(id, WatcherActive)
+		}
 	}
 	run, err := d.start(ctx, it)
 	if err != nil {
@@ -684,4 +785,280 @@ func equalExit(a, b *int) bool {
 		return a == b
 	}
 	return *a == *b
+}
+
+func union(a, b []string) []string {
+	seen := map[string]bool{}
+	for _, x := range a {
+		seen[x] = true
+	}
+	for _, x := range b {
+		if !seen[x] {
+			seen[x] = true
+			a = append(a, x)
+		}
+	}
+	return a
+}
+
+var watcherID = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+
+// CheckWatcher validates a watcher definition at the trust boundary (the owner's CLI or the agent's answer).
+func CheckWatcher(w Watcher) error {
+	if !watcherID.MatchString(w.ID) {
+		return fmt.Errorf("watcher id %q: 1-32 of a-z 0-9 _ -", w.ID)
+	}
+	if w.ID == "request" || w.ID == "runs" {
+		return fmt.Errorf("%s is built in", w.ID)
+	}
+	switch w.Kind {
+	case KindPoll:
+		if strings.TrimSpace(w.Spec["command"]) == "" {
+			return errors.New("a poll watcher needs a command")
+		}
+		if every := w.Spec["every"]; every != "" {
+			if v, err := time.ParseDuration(every); err != nil || v < 10*time.Second {
+				return fmt.Errorf("every %q: a Go duration of at least 10s", every)
+			}
+		}
+	case KindStream:
+		if strings.TrimSpace(w.Spec["command"]) == "" {
+			return errors.New("a stream watcher needs a command")
+		}
+	case KindIngest:
+	default:
+		return fmt.Errorf("watcher kind %q: poll, stream or ingest", w.Kind)
+	}
+	if strings.TrimSpace(w.Purpose) == "" {
+		return errors.New("a watcher needs a purpose")
+	}
+	return nil
+}
+
+func (d *Desk) checkChange(c WatcherChange) error {
+	cur, exists := d.watcher(c.Watcher.ID)
+	switch c.Action {
+	case ChangeCreate:
+		if exists && cur.Status != WatcherRetired {
+			return fmt.Errorf("watcher %s exists; tune it instead", c.Watcher.ID)
+		}
+		return CheckWatcher(c.Watcher)
+	case ChangeTune:
+		if !exists {
+			return fmt.Errorf("no watcher %s to tune", c.Watcher.ID)
+		}
+		return CheckWatcher(c.Watcher)
+	case ChangeRetire:
+		if !exists {
+			return fmt.Errorf("no watcher %s to retire", c.Watcher.ID)
+		}
+		if cur.Kind == KindRequest || cur.Kind == KindRuns {
+			return fmt.Errorf("%s is built in", c.Watcher.ID)
+		}
+		return nil
+	}
+	return fmt.Errorf("watcher change %q: create, tune or retire", c.Action)
+}
+
+func describeChange(c WatcherChange) string {
+	w := c.Watcher
+	switch c.Action {
+	case ChangeRetire:
+		return "Retire watcher " + w.ID + "."
+	}
+	parts := []string{fmt.Sprintf("%s watcher %s (%s): %s", c.Action, w.ID, w.Kind, w.Purpose)}
+	for _, k := range []string{"command", "every"} {
+		if v := w.Spec[k]; v != "" {
+			parts = append(parts, k+": "+v)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func (d *Desk) applyChange(c WatcherChange) error {
+	if err := d.checkChange(c); err != nil {
+		return err
+	}
+	switch c.Action {
+	case ChangeRetire:
+		return d.SetWatcherStatus(c.Watcher.ID, WatcherRetired)
+	case ChangeCreate:
+		w := c.Watcher
+		w.By, w.Status = "agent", WatcherTrial
+		return d.defineWatcher(w)
+	default:
+		cur, _ := d.watcher(c.Watcher.ID)
+		w := c.Watcher
+		w.By, w.Status = cur.By, cur.Status
+		return d.defineWatcher(w)
+	}
+}
+
+func (d *Desk) defineWatcher(w Watcher) error {
+	unlock, err := d.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return store.Append(d.state("watchers.jsonl"), watcherRecord{Kind: "defined", At: d.stamp(), Watcher: &w})
+}
+
+// AddWatcher is the owner adding a watcher directly. It is active at once: the owner approved it by adding it.
+func (d *Desk) AddWatcher(w Watcher) error {
+	if err := CheckWatcher(w); err != nil {
+		return err
+	}
+	if cur, ok := d.watcher(w.ID); ok && cur.Status != WatcherRetired {
+		return fmt.Errorf("watcher %s exists", w.ID)
+	}
+	w.By, w.Status = "owner", WatcherActive
+	return d.defineWatcher(w)
+}
+
+// SetWatcherStatus moves a watcher between trial, active and retired.
+func (d *Desk) SetWatcherStatus(id, status string) error {
+	w, ok := d.watcher(id)
+	if !ok {
+		return fmt.Errorf("no watcher %s", id)
+	}
+	if w.Kind == KindRequest || w.Kind == KindRuns {
+		return fmt.Errorf("%s is built in", id)
+	}
+	switch status {
+	case WatcherTrial, WatcherActive, WatcherRetired:
+	default:
+		return fmt.Errorf("watcher status %q", status)
+	}
+	unlock, err := d.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return store.Append(d.state("watchers.jsonl"), watcherRecord{Kind: "status", At: d.stamp(), ID: id, Status: status})
+}
+
+// Attach adds events to an existing proposal instead of filing a duplicate. Attaching to a done proposal means its
+// problem came back: it becomes recurred and open again.
+func (d *Desk) Attach(id string, eventIDs []string) (Item, error) {
+	it, err := d.Item(id)
+	if err != nil {
+		return Item{}, err
+	}
+	if len(eventIDs) == 0 {
+		return it, errors.New("attach needs events")
+	}
+	events, err := d.Events()
+	if err != nil {
+		return it, err
+	}
+	byID := map[string]Event{}
+	for _, e := range events {
+		byID[e.ID] = e
+	}
+	var ids, watchers []string
+	for _, e := range eventIDs {
+		e = NormalizeID("E", e)
+		ev, ok := byID[e]
+		if !ok {
+			return it, fmt.Errorf("no event %s", e)
+		}
+		ids = append(ids, e)
+		watchers = union(watchers, []string{ev.Watcher})
+	}
+	unlock, err := d.lock()
+	if err != nil {
+		return it, err
+	}
+	err = store.Append(d.state("proposals.jsonl"), proposalRecord{Kind: "attached", At: d.stamp(), ID: it.ID, Events: ids, Watchers: watchers})
+	if err == nil && it.Status == Done {
+		err = d.setStatus(it.ID, Recurred, "", "inkwell")
+	}
+	unlock()
+	if err != nil {
+		return it, err
+	}
+	return d.Item(it.ID)
+}
+
+type digestRecord struct {
+	Proposal string `json:"proposal"`
+	Pass     string `json:"pass"`
+	How      string `json:"how"`
+	At       string `json:"at"`
+}
+
+// Undigested lists rejected proposals whose reason has not yet become knowledge (or an explained skip).
+func (d *Desk) Undigested() ([]Item, error) {
+	recs, err := store.Read[digestRecord](d.state("digested.jsonl"))
+	if err != nil {
+		return nil, err
+	}
+	done := map[string]bool{}
+	for _, r := range recs {
+		done[r.Proposal] = true
+	}
+	items, err := d.Items()
+	if err != nil {
+		return nil, err
+	}
+	var out []Item
+	for _, it := range items {
+		if it.Status == Rejected && !done[it.ID] {
+			out = append(out, it)
+		}
+	}
+	return out, nil
+}
+
+// MarkDigested records that a rejection was turned into knowledge or skipped with a reason.
+func (d *Desk) MarkDigested(proposal, pass, how string) error {
+	return store.Append(d.state("digested.jsonl"), digestRecord{Proposal: proposal, Pass: pass, How: how, At: d.stamp()})
+}
+
+// Signal is one line a watcher saw.
+type Signal struct {
+	Key  string
+	Body string
+}
+
+// EmitMany records signals from one watcher, skipping keys already seen, up to limit new events (0: no limit). It
+// reads the log once, so a poll that prints the same long list every time stays cheap. It returns the new events.
+func (d *Desk) EmitMany(watcher string, signals []Signal, limit int) ([]Event, error) {
+	unlock, err := d.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	events, err := d.Events()
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	for _, e := range events {
+		if e.Watcher == watcher {
+			seen[e.Key] = true
+		}
+	}
+	var out []Event
+	n := len(events)
+	for _, s := range signals {
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+		if s.Key == "" {
+			sum := sha256.Sum256([]byte(s.Body))
+			s.Key = hex.EncodeToString(sum[:12])
+		}
+		if seen[s.Key] || strings.TrimSpace(s.Body) == "" {
+			continue
+		}
+		seen[s.Key] = true
+		n++
+		e := Event{ID: fmt.Sprintf("E-%04d", n), Watcher: watcher, At: d.stamp(), Key: s.Key, Body: s.Body}
+		if err := store.Append(d.state("events.jsonl"), e); err != nil {
+			return out, err
+		}
+		out = append(out, e)
+	}
+	return out, nil
 }
