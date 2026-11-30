@@ -1,0 +1,24 @@
+{
+  "agents": {
+    "claude": [
+      "claude"
+    ],
+    "codex": [
+      "codex"
+    ]
+  },
+  "agent": "claude",
+  "thinker": [
+    "claude",
+    "-p",
+    "--permission-mode",
+    "plan"
+  ],
+  "knowledge": "knowledge",
+  "debounce": "30s",
+  "maxWait": "5m",
+  "review": "6h",
+  "maxProposals": 5,
+  "budget": 5,
+  "holdAfter": "72h"
+}

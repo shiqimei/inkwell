@@ -272,6 +272,7 @@ internal/engine/      one per desk (a lock in .inkwell/): watcher processes, HTT
 internal/pass/        the pass prompt and the parser for its answer
 internal/knowledge/   the OKF bundle: validate, write, index, owner-edit detection
 internal/desk/        watchers, events, proposals, decisions, runs, digestion records
+internal/dev/         inkwell dev: build, watch the source, reload the TUI in place, survive crashes
 internal/backend/     Backend interface and the hc implementation
 internal/store/       append-only JSONL and locks
 ```
@@ -330,6 +331,7 @@ Noise: <what was set aside>
 
 ```
 inkwell                            the TUI
+inkwell dev                        the TUI built from this source, reloaded when it changes
 inkwell init [dir]                 write inkwell.json and knowledge/charter.md
 inkwell serve                      the engine without the TUI
 inkwell request [-agent a] <text>  the request watcher: runs now

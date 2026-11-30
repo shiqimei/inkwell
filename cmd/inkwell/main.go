@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/shiqimei/inkwell/internal/backend"
 	"github.com/shiqimei/inkwell/internal/desk"
+	"github.com/shiqimei/inkwell/internal/dev"
 	"github.com/shiqimei/inkwell/internal/engine"
 	"github.com/shiqimei/inkwell/internal/knowledge"
 	"github.com/shiqimei/inkwell/internal/store"
@@ -26,6 +28,7 @@ const usage = `inkwell - finds work for coding agents
 
 Usage:
   inkwell [-d dir]                         the TUI: type a request, watch runs, decide, attach
+  inkwell dev [-d dir]                     the TUI built from the source here, reloaded when the source changes
   inkwell init [dir]                       write inkwell.json and knowledge/charter.md
   inkwell request [-d dir] [-agent a] <text>   run the owner's request now (- reads stdin)
   inkwell list [-d dir]                    proposals
@@ -51,7 +54,11 @@ Runs go through herdr-core (hc). Flags go before arguments.
 var version = "dev"
 
 func main() {
-	if err := run(os.Args[1:]); err != nil {
+	err := run(os.Args[1:])
+	if errors.Is(err, tui.ErrReload) {
+		os.Exit(dev.ExitReload)
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "inkwell:", err)
 		os.Exit(1)
 	}
@@ -115,6 +122,12 @@ func run(args []string) error {
 			return err
 		}
 		return tui.Run(d)
+	case "dev":
+		src, err := dev.FindSource(".")
+		if err != nil {
+			return err
+		}
+		return dev.Run(src, []string{"-d", *dir})
 	case "help", "-h", "--help":
 		fmt.Print(usage)
 		return nil

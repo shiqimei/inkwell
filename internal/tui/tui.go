@@ -4,6 +4,8 @@ package tui
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/shiqimei/inkwell/internal/desk"
+	"github.com/shiqimei/inkwell/internal/dev"
 	"github.com/shiqimei/inkwell/internal/engine"
 	"github.com/shiqimei/inkwell/internal/knowledge"
 )
@@ -65,12 +68,26 @@ type app struct {
 	// rejecting holds the proposal id while the input line asks for a rejection reason.
 	rejecting string
 
+	// devSrc is the source tree in dev mode; reload is set when a new binary is built and waits for a running pass.
+	devSrc string
+	reload bool
+	// devErr is the last failed dev build; it stays in the footer until a build succeeds.
+	devErr string
+
 	snap    snapshot
 	message string
 	msgErr  bool
 	msgAt   time.Time
 	busy    bool
 	quit    bool
+}
+
+// ErrReload is returned in dev mode when a new binary is built and the TUI should be restarted on it.
+var ErrReload = errors.New("reload")
+
+type viewState struct {
+	View int            `json:"view"`
+	Sel  [viewCount]int `json:"sel"`
 }
 
 // Run starts the TUI on d and returns when the owner quits.
@@ -87,8 +104,17 @@ func Run(d *desk.Desk) error {
 		}
 	}()
 
-	a := &app{d: d, t: t, eng: engine.New(d), engineAt: "here"}
+	a := &app{d: d, t: t, eng: engine.New(d), engineAt: "here", devSrc: os.Getenv(dev.EnvSrc)}
 	a.rows, a.cols = size()
+	statePath := d.StatePath("tui.json")
+	if a.devSrc != "" {
+		if data, err := os.ReadFile(statePath); err == nil {
+			var vs viewState
+			if json.Unmarshal(data, &vs) == nil && vs.View >= 0 && vs.View < viewCount {
+				a.view, a.sel = vs.View, vs.Sel
+			}
+		}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	engineDone := make(chan error, 1)
@@ -123,6 +149,26 @@ func Run(d *desk.Desk) error {
 	defer tick.Stop()
 	refresh()
 
+	built := make(chan error, 1)
+	if a.devSrc != "" {
+		go func() {
+			fp := dev.Fingerprint(a.devSrc)
+			for {
+				next, err := dev.WaitForChange(ctx, a.devSrc, fp)
+				if err != nil {
+					return
+				}
+				fp = next
+				err = dev.Build(ctx, a.devSrc, os.Getenv(dev.EnvNext))
+				select {
+				case built <- err:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+	}
+
 	for !a.quit {
 		a.draw()
 		select {
@@ -147,8 +193,31 @@ func Run(d *desk.Desk) error {
 			} else if err != nil {
 				a.engineAt = "error: " + err.Error()
 			}
+		case err := <-built:
+			if err != nil {
+				first := err.Error()
+				for _, line := range strings.Split(first, "\n") {
+					if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "#") {
+						first = line // go build starts with "# package"; the error is the next line
+						break
+					}
+				}
+				a.devErr = "dev: build failed, still on the old version: " + first
+			} else {
+				a.devErr, a.reload = "", true
+			}
 		case <-tick.C:
 			refresh()
+		}
+		// A reload waits for a running pass: restarting would kill the thinker halfway.
+		if a.reload {
+			if th := a.eng.Thinking(); th != "" {
+				a.say(false, "dev: new build ready; reloading after %s", th)
+			} else {
+				data, _ := json.Marshal(viewState{View: a.view, Sel: a.sel})
+				_ = os.WriteFile(statePath, data, 0o644)
+				return ErrReload
+			}
 		}
 	}
 	return nil
@@ -615,9 +684,12 @@ func (a *app) draw() {
 		}
 	}
 	state := "watching"
+	if a.devSrc != "" {
+		state = "dev · watching"
+	}
 	switch {
 	case a.snap.thinking != "":
-		state = "thinking (" + a.snap.thinking + ")"
+		state = strings.TrimSuffix(state, "watching") + "thinking (" + a.snap.thinking + ")"
 	case a.engineAt == "elsewhere":
 		state = "engine in another process"
 	case a.engineAt != "here":
@@ -738,6 +810,8 @@ func (a *app) draw() {
 			style = sRed
 		}
 		f.add(style, " "+a.message)
+	} else if a.devErr != "" {
+		f.add(sRed, " "+a.devErr)
 	} else if a.snap.err != nil {
 		f.add(sRed, " "+a.snap.err.Error())
 	} else {

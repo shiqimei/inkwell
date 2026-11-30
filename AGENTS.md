@@ -22,6 +22,10 @@ the coding itself. Read `DESIGN.md` before changing anything; `docs/DESIGN.html`
 
 ## Commands
 
+- `go run ./cmd/inkwell dev` runs inkwell on this repo and reloads it when the source changes; your edits here go
+  live in the owner's running TUI as soon as they build. Keep every intermediate state building, or expect the
+  owner to see the compiler error.
+
 - `go vet ./... && go test ./...` after every code change; fix everything before committing.
 - `gofmt -l .` must print nothing.
 - Tests never call a real agent backend; use a scripted fake backend.

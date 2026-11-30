@@ -81,6 +81,24 @@ The rest happens on its own while the TUI (or `inkwell serve`) is open:
 `workdir` is where runs and passes start (default: the desk). The thinker gets the prompt on stdin and prints its
 answer; prompts and answers are kept in `.inkwell/passes/`. Every command works without the TUI: `inkwell help`.
 
+## Develop
+
+This repo is its own desk (`inkwell.json`, `knowledge/charter.md`; state in `.inkwell/`, ignored). Run it on itself
+with hot reload:
+
+```sh
+go run ./cmd/inkwell dev
+```
+
+`inkwell dev` builds `cmd/inkwell` and runs the TUI on this repo. When Go source changes, whether you edited it or an
+agent run did, it builds again: a failed build keeps the old version running and shows the compiler error at the
+bottom; a good one restarts the TUI on the new binary in place, on the same view. If a pass is thinking, the reload
+waits for it. Nothing is lost on a reload: state is in files, and runs and watchers keep running in hc. If the new code
+crashes, `inkwell dev` stays up, prints the panic, and starts again on your next save. Ctrl+c quits.
+
+Agent runs work in this same checkout, so their edits reload inkwell too: that is the bootstrap loop. Commit or stash
+your own work before accepting a proposal, or set `workdir` in `inkwell.json` to a separate worktree.
+
 ## License
 
 MIT
