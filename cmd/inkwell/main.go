@@ -210,11 +210,15 @@ func run(args []string) error {
 			return fmt.Errorf("%w: the running engine thinks on its own", engine.ErrElsewhere)
 		}
 		defer release()
+		e := engine.New(d)
 		reason := strings.Join(rest, " ")
+		if reason == "" {
+			reason = e.Due()
+		}
 		if reason == "" {
 			reason = "the owner asked for a pass"
 		}
-		rec, err := engine.New(d).Pass(ctx, reason)
+		rec, err := e.Pass(ctx, reason)
 		if err != nil {
 			return err
 		}

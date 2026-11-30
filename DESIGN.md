@@ -245,37 +245,72 @@ watchers ─▶ event log ─▶ triage pass ─▶ proposals ─▶ owner ─�
 
 ```
 cmd/inkwell/          CLI; no command opens the TUI
-internal/tui/         the TUI: raw mode through stty, key parser, views, attach
-internal/desk/        watchers, events, proposals, decisions, runs, sync (one package until it needs splitting)
+internal/tui/         the TUI: raw mode through stty, key parser, views, attach; runs the engine if nobody else does
+internal/engine/      one per desk (a lock in .inkwell/): watchers, ingest server, run sync, pass triggers, applying passes
+internal/pass/        the pass prompt and the parser for its answer
+internal/knowledge/   the OKF bundle: validate, write, index, owner-edit detection
+internal/desk/        watchers, events, proposals, decisions, runs, digestion records
 internal/backend/     Backend interface and the hc implementation
-internal/store/       append-only JSONL and the desk lock
+internal/store/       append-only JSONL and locks
 ```
 
-Later milestones add `internal/knowledge/` (OKF bundle) and `internal/pass/` (triage and review passes).
+A project directory holds `inkwell.json`, `knowledge/`, and `.inkwell/` (`events.jsonl`, `proposals.jsonl`,
+`runs.jsonl`, `watchers.jsonl`, `passes.jsonl`, `passes/<id>.prompt.md|answer.md`, `digested.jsonl`,
+`knowledge.jsonl`, `engine.log`, locks).
 
-A project directory holds `inkwell.json` (agents, default agent, workdir), `knowledge/`, and `.inkwell/`
-(`events.jsonl`, `proposals.jsonl`, `runs.jsonl`, `watchers.jsonl`, `lock`).
+### When a pass runs
+
+The engine checks every two seconds and starts a pass (one at a time) when:
+
+- there are new events since the last pass, and either the newest is older than `debounce` or the oldest is older
+  than `maxWait`. Runs starting or working are progress, not news, and don't count;
+- the owner rejected something since the last pass;
+- the owner edited knowledge by hand;
+- the desk has never had a pass (the first look: learn the project, propose the watchers it needs);
+- `review` has passed since the last pass.
+
+A failed pass waits five minutes before the next try. Whatever a pass gets wrong (a proposal without events, a
+refused knowledge entry, an undigested rejection, a proposal over budget) is listed in the next pass's prompt.
+
+### Pass answer format
+
+The thinker answers in sections, split only at these headings so knowledge bodies can have their own headings:
 
 ```
-inkwell                            the TUI: type a request, watch runs, decide, attach
+## Proposal: <title>          Events, Why, Task, Check
+## Attach: P-0004             Events
+## Watcher: create|tune|retire <id>   Kind, Command, Every, Purpose, Why
+## Knowledge: <id>            front matter + body
+## Skip: P-0007 <reason>      digests a rejection without an entry
+Noise: <what was set aside>
+```
+
+### Commands
+
+```
+inkwell                            the TUI
 inkwell init [dir]                 write inkwell.json and knowledge/charter.md
+inkwell serve                      the engine without the TUI
 inkwell request [-agent a] <text>  the request watcher: runs now
+inkwell pass [reason] | passes     think once now | past passes
 inkwell list | show <id>           proposals
 inkwell propose -event E-1 -title T -task T [-why W] [-check C]
 inkwell accept <id> [note]
 inkwell reject <id> <reason>
 inkwell runs | attach <run>
 inkwell watchers                   watchers with their scoreboard
-inkwell events
-inkwell emit [-key K] <watcher> <text>
+inkwell watcher add -kind K -command C [-every D] -purpose P <id> | watcher retire <id>
+inkwell knowledge [id]
+inkwell events | emit [-key K] <watcher> <text>
 ```
 
 ## Milestones
 
 1. **Runner and TUI.** Event log, request watcher, `runs` watcher, hc backend for Claude Code and Codex, the TUI.
    Useful on its own. (Done.)
-2. **Sensing.** `poll`, `stream` and `ingest` watchers; triage pass; proposals and decisions.
+2. **Sensing.** `poll`, `stream` and `ingest` watchers; triage pass; proposals and decisions. (Done.)
 3. **Knowledge.** Harness-level OKF: validated writes, pushed recall, rejection digestion, owner-edit detection.
+   (Done.)
 4. **Watchers by the agent.** Scoreboard, review pass, `watcher` proposals.
 5. **Closed loop.** Checks, `held` and `recurred`, ranking and the daily budget.
 

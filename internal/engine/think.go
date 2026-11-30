@@ -98,7 +98,9 @@ func since(at string) time.Duration {
 	return time.Since(t)
 }
 
-// due returns why a pass should run now, or "".
+// Due returns why a pass should run now, or "".
+func (e *Engine) Due() string { return e.due() }
+
 func (e *Engine) due() string {
 	last, ok := lastEnded(e.D)
 	if !ok {

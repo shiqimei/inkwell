@@ -10,7 +10,7 @@ crashes and in-code probes into events, writes **proposals** from them, and lets
 runs on Claude Code, Codex and other backends. Your decisions are the only score: they decide which watchers survive,
 and they accumulate in a **knowledge** bundle that holds the project's goals, taste and memory.
 
-Status: milestone 1 (runner and TUI). The design is in [DESIGN.md](DESIGN.md), with diagrams in
+Status: milestones 1-3 (runner and TUI, sensing, knowledge). The design is in [DESIGN.md](DESIGN.md), with diagrams in
 [docs/DESIGN.html](docs/DESIGN.html). The earlier local-model-first version is on the
 [`archive/local-llm-first`](https://github.com/shiqimei/inkwell/tree/archive/local-llm-first) branch.
 
@@ -27,28 +27,53 @@ Runs go through [herdr-core](https://github.com/herdrdev/herdr-core): install `h
 
 ```sh
 cd my-project
-inkwell init        # inkwell.json (agents) and knowledge/charter.md
-inkwell             # the TUI
+inkwell init        # inkwell.json and knowledge/charter.md: write the charter first
+inkwell             # the TUI; it also runs the watchers and passes for this desk
 ```
 
-In the TUI, type a request and press Enter: it is accepted at once and runs on the default agent in a terminal hc
-keeps alive. `@codex <request>` picks another agent. Runs keep going after you quit.
+Type a request and press Enter: it is accepted at once and runs on the default agent in a terminal hc keeps alive.
+`@codex <request>` picks another agent. Runs keep going after you quit.
+
+The rest happens on its own while the TUI (or `inkwell serve`) is open:
+
+- **Watchers** turn the outside world into events. The first pass looks at the project and proposes the watchers it
+  needs; you can also add one: `inkwell watcher add -kind poll -command "gh issue list --json number,title" -every 15m
+  -purpose "open issues" issues`. Kinds: `poll` (a command on an interval; only lines not seen before become events),
+  `stream` (a long-running command, one event per line), `ingest` (`POST /v1/ingest/<watcher>` when `listen` is set).
+- **Passes** think. New events (after a quiet minute), a fresh rejection, your edit to knowledge, or a periodic review
+  wake one. The thinker (`claude -p` in plan mode by default) reads the project read-only and answers with
+  proposals that cite their events, events attached to existing proposals, watcher changes, and knowledge.
+- **You decide.** Accept (`a`) runs the proposal; reject (`r`) needs one line of why. Watcher proposals change the
+  watcher set only when you accept them. Acceptance is counted per watcher (Watchers view).
+- **Knowledge** (`knowledge/`, an OKF bundle) holds the charter (yours), taste (learned from your decisions), and
+  memory. Every rejection must become a Taste entry or an explained skip. Edit any entry by hand: the next pass is
+  told what you changed.
 
 | Key | Where | Does |
 | --- | --- | --- |
 | Enter | input | run the request (empty input: attach to the selected run) |
-| ↑ ↓, Tab | anywhere | select, switch view (Proposals, Runs, Watchers, Events) |
+| ↑ ↓, Tab, 1-5 | anywhere / list | select, switch view (Proposals, Runs, Watchers, Knowledge, Events) |
 | Esc | input | switch to list keys |
 | a / r | list, Proposals | accept / reject (asks for the reason) |
 | Enter, o | list | attach to the run; `ctrl+\` comes back |
 | i, q | list | back to typing, quit |
 
-A run that waits on the agent (Claude's folder-trust prompt, a permission question) shows as `blocked`; attach and
-answer it there.
+`inkwell.json`:
 
-Every command also works without the TUI: `inkwell help`.
+```json
+{
+  "agents": {"claude": ["claude"], "codex": ["codex"]},
+  "agent": "claude",
+  "workdir": "../my-app",
+  "thinker": ["claude", "-p", "--permission-mode", "plan"],
+  "debounce": "30s", "maxWait": "5m", "review": "6h",
+  "maxProposals": 5,
+  "listen": "127.0.0.1:7714"
+}
+```
 
-Background: [Demand Isn't Scarce. Saying It Is.](https://shiqimei.github.io/posts/demand-is-not-the-bottleneck)
+`workdir` is where runs and passes start (default: the desk). The thinker gets the prompt on stdin and prints its
+answer; prompts and answers are kept in `.inkwell/passes/`. Every command works without the TUI: `inkwell help`.
 
 ## License
 
