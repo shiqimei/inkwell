@@ -49,7 +49,14 @@ func main() {
 	}
 }
 
+// version is set at release build time with -ldflags "-X main.version=v0.1.0".
+var version = "dev"
+
 func run(args []string) error {
+	if len(args) > 0 && (args[0] == "--version" || args[0] == "-v" || args[0] == "version") {
+		fmt.Println("inkwell", version)
+		return nil
+	}
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") && args[0] != "-h" && args[0] != "--help" {
 		return chat(args)
 	}
