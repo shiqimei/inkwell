@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>inkwell design</title>
+<style>
+  :root { --fg: #1d1d1f; --muted: #6e6e73; --bg: #fbfbf8; --line: #d8d8d2; --accent: #c2410c; --box: #ffffff; }
+  @media (prefers-color-scheme: dark) {
+    :root { --fg: #ececea; --muted: #9a9a96; --bg: #161615; --line: #3a3a37; --accent: #fb923c; --box: #1f1f1d; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+         font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+  main { max-width: 1080px; margin: 0 auto; padding: 48px 24px 96px; }
+  h1 { font-size: 34px; margin: 0 0 8px; letter-spacing: -0.01em; }
+  h2 { font-size: 22px; margin: 56px 0 12px; }
+  p.lede { font-size: 19px; color: var(--muted); max-width: 760px; margin: 0; }
+  p, li { max-width: 760px; }
+  code { font: 14px ui-monospace, SFMono-Regular, Menlo, monospace; }
+  figure { margin: 24px 0 8px; }
+  figure svg { width: 100%; height: auto; display: block; color: var(--fg); }
+  figcaption { color: var(--muted); font-size: 14px; margin-top: 8px; max-width: 760px; }
+  svg text { font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: currentColor; }
+  svg .box { fill: var(--box); stroke: currentColor; stroke-width: 1.25; }
+  svg .soft { fill: var(--box); stroke: var(--line); stroke-width: 1.25; }
+  svg .edge { fill: none; stroke: currentColor; stroke-width: 1.25; }
+  svg .dash { stroke-dasharray: 5 4; }
+  svg .hot { stroke: var(--accent); }
+  svg .hotfill { fill: var(--accent); }
+  svg .lbl { font-size: 12px; fill: var(--muted); }
+  svg .hotlbl { font-size: 12px; fill: var(--accent); }
+  svg .title { font-weight: 600; }
+  table { border-collapse: collapse; margin: 12px 0; font-size: 15px; }
+  th, td { text-align: left; padding: 6px 14px 6px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 500; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; margin-top: 16px; }
+  .card { border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; background: var(--box); }
+  .card h3 { margin: 0 0 4px; font-size: 16px; }
+  .card p { margin: 0; font-size: 15px; color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1>inkwell</h1>
+  <p class="lede">A harness that finds work for coding agents. It builds watchers, writes proposals from what they
+  see, lets the owner accept or reject, and hands accepted work to Claude Code, Codex and other backends. The owner's
+  decisions are the only score, and they decide which watchers survive.</p>
+
+  <h2>The loop</h2>
+  <figure>
+    <svg viewBox="0 0 1010 400" role="img" aria-label="Watchers emit events into a log; a triage pass reads new events and knowledge and writes proposals; the owner accepts the top ones; accepted work runs on an agent backend whose results come back through the runs watcher. The owner's own request skips triage and decision. Decisions feed a per-watcher scoreboard and knowledge, which drive a review pass that creates, tunes and retires watchers.">
+      <defs>
+        <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="currentColor"/>
+        </marker>
+        <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" class="hotfill"/>
+        </marker>
+      </defs>
+
+      <!-- request bypass -->
+      <path class="edge hot" d="M80,70 V30 H930 V68" marker-end="url(#ah)"/>
+      <text class="hotlbl" x="505" y="22" text-anchor="middle">request watcher: accepted at 100%, skips triage and decision</text>
+
+      <!-- top row -->
+      <rect class="box" x="20"  y="70" width="120" height="44" rx="6"/><text class="title" x="80"  y="97" text-anchor="middle">Watchers</text>
+      <rect class="box" x="190" y="70" width="120" height="44" rx="6"/><text class="title" x="250" y="97" text-anchor="middle">Event log</text>
+      <rect class="box" x="360" y="70" width="120" height="44" rx="6"/><text class="title" x="420" y="97" text-anchor="middle">Triage pass</text>
+      <rect class="box" x="530" y="70" width="120" height="44" rx="6"/><text class="title" x="590" y="97" text-anchor="middle">Proposals</text>
+      <rect class="box" x="700" y="70" width="120" height="44" rx="6"/><text class="title" x="760" y="97" text-anchor="middle">Owner</text>
+      <rect class="box" x="870" y="70" width="120" height="44" rx="6"/><text class="title" x="930" y="97" text-anchor="middle">Agent run</text>
+
+      <line class="edge" x1="140" y1="92" x2="188" y2="92" marker-end="url(#a)"/><text class="lbl" x="165" y="84" text-anchor="middle">emit</text>
+      <line class="edge" x1="310" y1="92" x2="358" y2="92" marker-end="url(#a)"/><text class="lbl" x="335" y="84" text-anchor="middle">new</text>
+      <line class="edge" x1="480" y1="92" x2="528" y2="92" marker-end="url(#a)"/><text class="lbl" x="505" y="84" text-anchor="middle">cite</text>
+      <line class="edge" x1="650" y1="92" x2="698" y2="92" marker-end="url(#a)"/><text class="lbl" x="675" y="84" text-anchor="middle">top N</text>
+      <line class="edge" x1="820" y1="92" x2="868" y2="92" marker-end="url(#a)"/><text class="lbl" x="845" y="84" text-anchor="middle">accept</text>
+
+      <!-- results return through the runs watcher -->
+      <path class="edge" d="M930,114 V200 H115 V116" marker-end="url(#a)"/>
+      <text class="lbl" x="598" y="192" text-anchor="middle">results and checks return as events (runs watcher)</text>
+
+      <!-- knowledge exchange with triage -->
+      <line class="edge" x1="405" y1="298" x2="405" y2="116" marker-end="url(#a)"/>
+      <text class="lbl" x="399" y="250" text-anchor="end">recall</text>
+      <line class="edge" x1="435" y1="114" x2="435" y2="296" marker-end="url(#a)"/>
+      <text class="lbl" x="441" y="250">writes</text>
+
+      <!-- bottom row -->
+      <rect class="box" x="20"  y="300" width="120" height="44" rx="6"/><text class="title" x="80" y="327" text-anchor="middle">Review pass</text>
+      <rect class="box" x="360" y="300" width="300" height="44" rx="6"/><text class="title" x="510" y="327" text-anchor="middle">Knowledge: goal · taste · memory</text>
+      <rect class="box" x="700" y="300" width="120" height="44" rx="6"/><text class="title" x="760" y="327" text-anchor="middle">Scoreboard</text>
+
+      <line class="edge" x1="760" y1="114" x2="760" y2="298" marker-end="url(#a)"/>
+      <text class="lbl" x="766" y="250">decisions</text>
+      <line class="edge" x1="700" y1="322" x2="662" y2="322" marker-end="url(#a)"/>
+      <text class="lbl" x="681" y="314" text-anchor="middle">why</text>
+      <line class="edge" x1="360" y1="322" x2="142" y2="322" marker-end="url(#a)"/>
+      <text class="lbl" x="251" y="314" text-anchor="middle">drives</text>
+      <path class="edge" d="M760,344 V384 H80 V346" marker-end="url(#a)"/>
+      <text class="lbl" x="420" y="378" text-anchor="middle">acceptance and outcome per watcher</text>
+      <line class="edge" x1="55" y1="300" x2="55" y2="116" marker-end="url(#a)"/>
+      <text class="lbl" x="49" y="250" text-anchor="end">create</text>
+      <text class="lbl" x="49" y="264" text-anchor="end">tune</text>
+      <text class="lbl" x="49" y="278" text-anchor="end">retire</text>
+    </svg>
+    <figcaption>Every task passes through the same loop. The owner's own request (orange) enters at the run, so inkwell
+    is a plain agent runner from day one; proactive work grows around it. Results come back as events, so the agent
+    sees whether its work held. Decisions are scored per watcher, and the review pass changes the watcher set, with the
+    owner approving each change.</figcaption>
+  </figure>
+
+  <h2>Six primitives</h2>
+  <div class="grid">
+    <div class="card"><h3>Watcher</h3><p>The core. Keeps looking at one part of the world: <code>poll</code>, <code>stream</code>, <code>ingest</code>, plus built-in <code>request</code> and <code>runs</code>. Built, tuned and retired by the agent, approved by the owner.</p></div>
+    <div class="card"><h3>Event stream</h3><p>Append-only log of what watchers saw, deduplicated by key, so a list that repeats only produces events when a line changes.</p></div>
+    <div class="card"><h3>Proposal</h3><p>Written from one event or several across watchers. Cites its events: no signal, no proposal. Carries a check for how to tell it worked.</p></div>
+    <div class="card"><h3>Acceptance</h3><p>The only score, given only by the owner. Credited to the watchers a proposal cited, kept apart from outcome (did the fix hold).</p></div>
+    <div class="card"><h3>Knowledge</h3><p>OKF bundle enforced by the harness: Charter, Taste, Watcher, Case, Fact. Pushed into every pass; every rejection must be digested.</p></div>
+    <div class="card"><h3>Agent run</h3><p>Accepted work on a backend (Claude Code, Codex, ...). inkwell's own thinking runs on the same backends, read-only. State lives in files, not transcripts.</p></div>
+  </div>
+
+  <h2>A proposal's life</h2>
+  <figure>
+    <svg viewBox="0 0 860 230" role="img" aria-label="A proposal is proposed, then accepted or rejected with a reason. Accepted work runs and finishes as done. Later events on its check watcher mark it held or recurred; a recurrence reopens it with the new events. An owner request enters directly at accepted.">
+      <defs>
+        <marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="currentColor"/>
+        </marker>
+        <marker id="bh" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" class="hotfill"/>
+        </marker>
+      </defs>
+      <rect class="box" x="20"  y="80" width="120" height="40" rx="20"/><text x="80"  y="105" text-anchor="middle">proposed</text>
+      <rect class="box" x="200" y="80" width="120" height="40" rx="20"/><text x="260" y="105" text-anchor="middle">accepted</text>
+      <rect class="box" x="380" y="80" width="120" height="40" rx="20"/><text x="440" y="105" text-anchor="middle">running</text>
+      <rect class="box" x="560" y="80" width="120" height="40" rx="20"/><text x="620" y="105" text-anchor="middle">done</text>
+      <rect class="box" x="720" y="30" width="120" height="40" rx="20"/><text x="780" y="55" text-anchor="middle">held</text>
+      <rect class="box" x="720" y="130" width="120" height="40" rx="20"/><text x="780" y="155" text-anchor="middle">recurred</text>
+      <rect class="soft" x="20" y="170" width="120" height="40" rx="20"/><text x="80" y="195" text-anchor="middle">rejected</text>
+
+      <line class="edge" x1="140" y1="100" x2="198" y2="100" marker-end="url(#b)"/><text class="lbl" x="170" y="92" text-anchor="middle">owner</text>
+      <line class="edge" x1="320" y1="100" x2="378" y2="100" marker-end="url(#b)"/><text class="lbl" x="350" y="92" text-anchor="middle">backend</text>
+      <line class="edge" x1="500" y1="100" x2="558" y2="100" marker-end="url(#b)"/><text class="lbl" x="530" y="92" text-anchor="middle">result</text>
+      <path class="edge" d="M680,92 L718,58" marker-end="url(#b)"/>
+      <path class="edge" d="M680,108 L718,142" marker-end="url(#b)"/>
+      <text class="lbl" x="704" y="104" text-anchor="middle">check</text>
+      <line class="edge" x1="80" y1="120" x2="80" y2="168" marker-end="url(#b)"/><text class="lbl" x="88" y="150">with a reason</text>
+      <path class="edge dash" d="M780,170 V218 H200 V150 Q200,140 140,112" marker-end="url(#b)"/>
+      <text class="lbl" x="480" y="212" text-anchor="middle">reopened with the new events; why the fix failed goes to knowledge</text>
+      <path class="edge hot" d="M260,20 V78" marker-end="url(#bh)"/>
+      <text class="hotlbl" x="268" y="32">owner request enters here</text>
+    </svg>
+    <figcaption>Done is not the end. The check names a watcher and the change that counts as success, so later events
+    mark the work held or recurred. A recurrence reopens the proposal instead of starting a new one, which is how
+    "the fix didn't hold" becomes memory.</figcaption>
+  </figure>
+
+  <h2>A watcher's life</h2>
+  <figure>
+    <svg viewBox="0 0 860 170" role="img" aria-label="A watcher is proposed by the agent or owner, approved by the owner into trial, promoted to active when its proposals are accepted, retuned while active, and retired when its proposals keep being rejected as not mattering. The request and runs watchers are built in and never retire.">
+      <defs>
+        <marker id="c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="currentColor"/>
+        </marker>
+      </defs>
+      <rect class="box" x="20"  y="70" width="120" height="40" rx="6"/><text x="80"  y="95" text-anchor="middle">proposed</text>
+      <rect class="box" x="230" y="70" width="120" height="40" rx="6"/><text x="290" y="95" text-anchor="middle">trial</text>
+      <rect class="box" x="460" y="70" width="120" height="40" rx="6"/><text x="520" y="95" text-anchor="middle">active</text>
+      <rect class="soft" x="700" y="70" width="120" height="40" rx="6"/><text x="760" y="95" text-anchor="middle">retired</text>
+      <line class="edge" x1="140" y1="90" x2="228" y2="90" marker-end="url(#c)"/><text class="lbl" x="185" y="82" text-anchor="middle">owner approves</text>
+      <line class="edge" x1="350" y1="90" x2="458" y2="90" marker-end="url(#c)"/><text class="lbl" x="405" y="82" text-anchor="middle">proposals accepted</text>
+      <line class="edge" x1="580" y1="90" x2="698" y2="90" marker-end="url(#c)"/><text class="lbl" x="640" y="82" text-anchor="middle">"doesn't matter"</text>
+      <path class="edge" d="M500,70 C490,30 550,30 540,68" marker-end="url(#c)"/><text class="lbl" x="520" y="26" text-anchor="middle">retune</text>
+      <path class="edge" d="M290,110 V145 H760 V112" marker-end="url(#c)"/><text class="lbl" x="525" y="139" text-anchor="middle">trial never earns acceptance</text>
+    </svg>
+    <figcaption>Watchers are judged by how their proposals fare, not by how many they produce; a quiet crash watcher is
+    good news. Every change to the set is a watcher proposal, because a watcher runs unattended.</figcaption>
+  </figure>
+
+  <h2>Why knowledge lives in the harness</h2>
+  <table>
+    <tr><th>In Fennec (prompt asks the agent)</th><th>In inkwell (harness enforces)</th></tr>
+    <tr><td>Entries without <code>type</code> hid the whole bundle</td><td>Front matter validated; bad entries sent back</td></tr>
+    <tr><td>Index went stale</td><td>Index rebuilt on every write</td></tr>
+    <tr><td>One entry grew into a nine-round log</td><td>Same id replaces; entries over ~4 KB must split</td></tr>
+    <tr><td>Recall depended on the agent searching</td><td>Index and relevant entries pushed into every pass</td></tr>
+    <tr><td>Rejection reasons read once</td><td>Each must become a Taste entry or an explained skip</td></tr>
+  </table>
+
+  <h2>Guarantees</h2>
+  <ul>
+    <li><b>No signal, no proposal.</b> A proposal without cited events is dropped.</li>
+    <li><b>The owner holds direction and veto:</b> the charter, every decision, every watcher change.</li>
+    <li><b>Append-only records:</b> events, the proposal ledger and runs are JSONL logs.</li>
+    <li><b>Busywork is visible:</b> per-watcher acceptance and outcome expose padding.</li>
+  </ul>
+
+  <h2>Milestones</h2>
+  <ol>
+    <li><b>Runner:</b> event log, request and runs watchers, Claude Code and Codex backends.</li>
+    <li><b>Sensing:</b> poll, stream and ingest watchers; triage pass; proposals and decisions.</li>
+    <li><b>Knowledge:</b> validated writes, pushed recall, rejection digestion, owner-edit detection.</li>
+    <li><b>Watchers by the agent:</b> scoreboard, review pass, watcher proposals.</li>
+    <li><b>Closed loop:</b> checks, held and recurred, ranking and the daily budget.</li>
+  </ol>
+  <p style="color:var(--muted)">Full text: <code>DESIGN.md</code>. The earlier local-model-first version is on the
+  <code>archive/local-llm-first</code> branch.</p>
+</main>
+</body>
+</html>

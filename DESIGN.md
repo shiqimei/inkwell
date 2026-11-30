@@ -1,0 +1,273 @@
+# inkwell design
+
+inkwell is a harness that finds work for coding agents. It builds and runs **watchers** that turn the outside world
+into events, writes **proposals** from those events, lets the owner accept or reject them, and hands accepted work
+to an agent backend (Claude Code, Codex, ...). The owner's decisions are the only score in the system. They decide
+which watchers survive, and they accumulate in a **knowledge** bundle that holds the project's goals, taste and
+memory.
+
+Background: [Demand Isn't Scarce. Saying It Is.](https://shiqimei.github.io/posts/demand-is-not-the-bottleneck)
+
+## Problem
+
+Coding agents are good at doing work. Before any work reaches them, someone has to **see it, think it through and
+write it down**. Demand is everywhere (user feedback, red CI, crashes, slow pages, stale dependencies), but every
+task squeezes through one person's attention.
+
+Connecting an agent to signal sources does not fix this by itself. The three steps move to the agent, and the usual
+tools for them do not work:
+
+- **Timers and event triggers only decide when to wake up.** Someone still writes "if X then do Y". A trigger rule is
+  a demand written in advance, so it goes through the same person.
+- **A fixed threshold for "worth doing" can't be written down.** People can't state theirs either; they rank.
+- **Agents work open loop.** An agent fixes the slow list refresh, says "resolved", and never learns that the fix
+  did not hold. Two days later the owner hits the same bug and writes the request again (Fennec FEN-60, then
+  FEN-234).
+- **Taste has nowhere to live.** A rejection reason is read once and forgotten.
+
+## Core idea
+
+Treat the agent like a new hire, not a rules engine. You don't write if-then rules for a new hire. You give them
+accounts, tell them what matters, and correct them by reacting to what they suggest. Over time they learn what to
+look at and what is worth doing.
+
+inkwell makes that loop explicit:
+
+1. It **builds watchers**: connect Discord, CI and crash reporting; add timing probes, benchmarks and data checks to
+   the code.
+2. Watchers produce **events**. inkwell writes **proposals** from them, and every proposal names the events, and so
+   the watchers, it came from.
+3. The owner **accepts or rejects**, with one line of why when rejecting. Acceptance is decided by the owner and by
+   nothing else.
+4. inkwell **tunes watchers by their acceptance**. A watcher whose proposals get accepted gets more attention. A
+   noisy one gets retuned, judged differently or retired. Where nothing is watching, it proposes a new watcher.
+5. Every rejection reason and every result goes into **knowledge**. Over time knowledge holds the project's goals,
+   taste and memory, and it is what drives the agent to create, maintain and retire watchers.
+
+The learning target is not "which proposal will the owner accept" but "where to look and what counts as a
+problem". Taste ends up in the watcher set and in knowledge, where the owner can read and edit it.
+
+## Primitives
+
+```
+  watcher ──emits──▶ event ──cited by──▶ proposal ──owner decides──▶ run (agent backend)
+     ▲                                       │                          │
+     │                                acceptance per watcher            │ result, check
+     └──── knowledge (goal · taste · memory) ◀──────────────────────────┘
+```
+
+### Watcher
+
+The core of the harness: something that keeps looking at one part of the world and reports what it sees.
+
+| Field | Meaning |
+| --- | --- |
+| `id` | `discord`, `ci-main`, `crash-ios`, `list-refresh-latency` |
+| `kind` | how inkwell runs it (below) |
+| `spec` | kind-specific: command, interval, endpoint secret, ... |
+| `purpose` | why it exists, in one sentence; links to its knowledge entry |
+| `by` | `owner` or `agent` |
+| `status` | `proposed`, `trial`, `active`, `retired` |
+
+Kinds, each a tagged variant inkwell switches on:
+
+- `request`: the owner's own requests (Fennec's "new request"). Built in, cannot be retired. See below.
+- `poll`: a command run on an interval; inkwell diffs its output lines, so only new or changed lines become events.
+  `gh run list`, `tail crashes.log`, a dependency audit.
+- `stream`: a long-running command whose stdout lines are events. A Discord gateway client, `kubectl logs -f`.
+- `ingest`: an HTTP endpoint (`POST /v1/ingest/<watcher>`) for webhooks and for `inkwell emit <watcher> <json>`.
+  Probes the agent adds to the code (timings, data checks, assertions) report through it.
+- `runs`: built in. Every agent run reports its start, end and result here, so inkwell sees its own work.
+
+A watcher that needs a code change (a timing probe in the app, a benchmark in CI) is built by a normal work proposal.
+Its task says which watcher it installs, and the watcher goes live when that run succeeds.
+
+### Event
+
+One observation from one watcher. Append-only, stored in `events.jsonl`.
+
+```json
+{"id": "E-1042", "watcher": "discord", "at": "2026-11-30T13:02:11Z",
+ "key": "msg:1181", "body": "list still takes 3s to update after opening", "refs": ["https://discord.com/..."]}
+```
+
+`key` deduplicates: a poll watcher that prints the same open issue every run produces one event, and a new event
+only when the line changes.
+
+### Proposal
+
+A piece of work written so the owner can decide in a few seconds and an agent can start right away. It is built from
+one event or from several events across watchers (ten complaints and a slow-timing probe are one proposal).
+
+| Field | Meaning |
+| --- | --- |
+| `kind` | `work` (do something in the project) or `watcher` (create, tune or retire a watcher) |
+| `events` | the events it cites; no events, no proposal |
+| `title`, `why`, `task` | what, why it matters under the charter, what the agent should do |
+| `check` | which watcher shows whether it worked, and what change counts as success |
+| `status` | `proposed`, `accepted`, `rejected`, `running`, `done`, `held`, `recurred` |
+| `note` | the owner's line of why (required on reject) |
+
+An open proposal absorbs new events about the same thing instead of spawning a duplicate. A new event that matches a
+`done` proposal marks it `recurred`, and inkwell records why the earlier fix did not hold.
+
+### Acceptance
+
+The only score in the system, and only the owner gives it. inkwell credits each decision to the watchers whose events
+the proposal cited and keeps a scoreboard per watcher:
+
+| watcher | proposals | accepted | rejected | held | recurred |
+| --- | --- | --- | --- | --- | --- |
+| `ci-main` | 6 | 6 | 0 | 5 | 0 |
+| `discord` | 14 | 5 | 9 | 4 | 1 |
+
+Two scores, kept apart: **acceptance** (did the owner think it was worth doing) and **outcome** (did the check hold
+afterward). A quiet watcher is not penalized: a crash watcher with nothing to report is good news. Watchers are judged
+by how their proposals fare, not by how many they produce.
+
+Rejection reasons are split in two, because they blame different things: "this kind of thing doesn't matter" counts
+against the watcher; "the fix is wrong" counts against the proposal.
+
+### Knowledge
+
+An [OKF](https://github.com/GoogleCloudPlatform/knowledge-catalog/blob/main/okf/SPEC.md) bundle, the same format as
+Fennec's queue knowledge: one markdown file per concept, YAML front matter (`type`, `title`, `description`, `tags`,
+`sources`), and an `INDEX.md`. It can point at a Fennec project's bundle so both share one copy.
+
+| Type | Written by | Holds |
+| --- | --- | --- |
+| `Charter` | owner | who this is for, what matters, what we won't do (the goal) |
+| `Taste` | agent | what decisions taught: "don't propose one-person UI nits" (the taste) |
+| `Watcher` | agent | why a watcher exists, how it is tuned, what it taught |
+| `Case` | agent | problems handled, fixes that did not hold, and why (the memory) |
+| `Fact` | agent | things learned about the project while checking a signal |
+
+Knowledge is a harness concern, not a prompt instruction. In Fennec the prompt says "keep the bundle up to date" and
+the rest depends on the agent remembering. That failed in practice: entries without `type` hid the whole bundle, the
+index went stale, one entry grew into a nine-round log, and recall depended on the agent thinking to search. inkwell
+enforces it instead:
+
+- **Writes go through the harness.** The agent writes `## Knowledge: <id>` sections in its answer. inkwell validates
+  the front matter, fills in `sources` (the proposals and events involved) and dates, writes the file and rebuilds
+  the index. Writing an existing id replaces the entry; `status: deprecated` retires it. Entries over ~4 KB are sent
+  back to be split.
+- **Recall is pushed, not remembered.** Every pass includes the index and the full text of entries relevant to the
+  events at hand.
+- **Every rejection is digested.** When a rejection reaches the agent, it must write or update a `Taste` entry, or
+  say why nothing needs recording.
+- **Owner edits are the strongest signal.** inkwell remembers what it last wrote to each file. If the owner changed
+  it, the next pass says what changed.
+
+### Agent run
+
+Accepted work runs on an agent backend. inkwell does not write code itself.
+
+```go
+type Backend interface {
+	Name() string                                   // "claude", "codex", ...
+	Start(ctx context.Context, spec RunSpec) (Run, error)
+}
+
+type RunSpec struct {
+	Workdir   string   // the project checkout, or a fresh worktree
+	Prompt    string   // proposal + relevant knowledge + the check to satisfy
+	ReadOnly  bool     // true for inkwell's own thinking passes
+}
+```
+
+Adapters wrap each CLI's non-interactive mode (`claude -p`, `codex exec`, ...). A run's start, output, result and exit
+go to the `runs` watcher, so the result of every run comes back as events and the loop closes.
+
+inkwell's own thinking (triage and watcher review) runs on the same backends, read-only. inkwell has no model client
+of its own and no long-lived transcript: **state lives in files** (events, ledger, knowledge), and each pass starts
+from them. That is what makes the agent continuous across sessions without depending on any one model or server.
+
+### The request watcher
+
+The owner's own request is a special watcher:
+
+- Highest priority, acceptance fixed at 100%.
+- Its event becomes an accepted proposal immediately and goes straight to a run, skipping triage and decision.
+- It still goes through the rest of the loop: the run reports to `runs`, the result becomes a `Case`, a `check` can
+  be attached, and a recurrence links back to it.
+
+So inkwell works as a plain agent runner from day one, and proactive work grows around it.
+
+## The loop
+
+```
+watchers ─▶ event log ─▶ triage pass ─▶ proposals ─▶ owner ─▶ runs ─▶ runs watcher
+   ▲                         ▲    │                    │                    │
+   │                         │    └─ knowledge writes  │ decisions          │ results, checks
+   │                         └──── knowledge ◀─────────┴────────────────────┘
+   └──── review pass: create / tune / retire (as watcher proposals)
+```
+
+1. **Watch.** The supervisor keeps watchers running and appends their events.
+2. **Triage pass.** Woken by new events (debounced), not by a schedule anyone writes. Input: new events, open
+   proposals, decisions since the last pass, the watcher scoreboard, the knowledge index and relevant entries. Output:
+   new proposals, events attached to existing ones, knowledge writes, and one line on what was set aside as noise.
+   The agent may also ask to be woken at a time or on a condition ("look at crash rate 24 h after the release").
+3. **Decide.** The owner sees the top proposals, ranked. There is a daily budget (say five) instead of a threshold;
+   anything below the cut waits and is ranked again. The budget grows when acceptance is high and shrinks when it
+   drops.
+4. **Run.** Accepted work goes to a backend. Request events skip straight here.
+5. **Close the loop.** Run results arrive as events. Later events on the check's watcher mark the proposal `held` or
+   `recurred`. Both become knowledge.
+6. **Review pass.** Less often, the agent reads the scoreboard and knowledge and proposes watcher changes: strengthen,
+   retune, retire, or build one where a kind of problem is invisible ("we have no crash reporting"). These are
+   `watcher` proposals and need the owner's approval, because a watcher is a command that runs unattended.
+
+## Guarantees
+
+- **No signal, no proposal.** A proposal without cited events is dropped.
+- **The owner holds direction and veto.** Charter, decisions and approval of watchers are human; everything else is
+  the agent's.
+- **Nothing unattended runs without approval.** New and changed watcher specs are proposals.
+- **Append-only records.** Events, the proposal ledger and runs are JSONL logs; nothing is edited in place.
+- **Busywork is visible.** Per-watcher acceptance and outcome expose a watcher that pads the count.
+
+## Layout
+
+```
+cmd/inkwell/          CLI and daemon
+internal/watcher/     kinds, supervisor, scoreboard
+internal/event/       event log, dedup
+internal/proposal/    ledger, parsing, ranking, budget
+internal/knowledge/   OKF bundle: validate, write, index, recall, owner-edit detection
+internal/pass/        triage and review passes (prompts in, sections out)
+internal/backend/     Backend interface; claude, codex adapters
+internal/run/         run manager, logs, results to the runs watcher
+internal/server/      HTTP: ingest, requests, decisions
+```
+
+A project directory holds `inkwell.json` (backends, budget), `knowledge/`, and `.inkwell/` (`watchers.jsonl`,
+`events.jsonl`, `proposals.jsonl`, `runs/`).
+
+```
+inkwell init                       set up a project
+inkwell serve                      run watchers, passes and runs
+inkwell request "<text>"           the request watcher
+inkwell list | show <id>           proposals
+inkwell accept <id> [note]
+inkwell reject <id> <reason>
+inkwell watchers                   watchers with their scoreboard
+inkwell emit <watcher> <json>      send an event (for probes and scripts)
+inkwell runs | logs <run>
+```
+
+## Milestones
+
+1. **Runner.** Event log, request watcher, `runs` watcher, Claude Code and Codex backends. Useful on its own.
+2. **Sensing.** `poll`, `stream` and `ingest` watchers; triage pass; proposals and decisions.
+3. **Knowledge.** Harness-level OKF: validated writes, pushed recall, rejection digestion, owner-edit detection.
+4. **Watchers by the agent.** Scoreboard, review pass, `watcher` proposals.
+5. **Closed loop.** Checks, `held` and `recurred`, ranking and the daily budget.
+
+## Not in scope
+
+- inkwell does not edit code; backends do.
+- It does not ship a model client or tune for one inference server.
+- It does not replace a queue UI. Fennec or an issue tracker can show proposals and take decisions.
+
+The earlier local-model-first version is on the `archive/local-llm-first` branch.
