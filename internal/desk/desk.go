@@ -1,0 +1,687 @@
+// Package desk is one project's inkwell: its watchers, event log, proposals, decisions and runs. Everything is kept
+// in append-only JSONL files under .inkwell/, so state lives in files and any process can pick up where another left
+// off.
+package desk
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/shiqimei/inkwell/internal/backend"
+	"github.com/shiqimei/inkwell/internal/store"
+)
+
+// Config is inkwell.json.
+type Config struct {
+	// Agents maps an agent name to its command. The task is appended as the last argument.
+	Agents map[string][]string `json:"agents"`
+	// Agent is the default agent.
+	Agent string `json:"agent"`
+	// Workdir is where runs start, relative to the desk. Default: the desk itself.
+	Workdir string `json:"workdir,omitempty"`
+}
+
+// DefaultConfig is what init writes and what a missing inkwell.json means.
+func DefaultConfig() Config {
+	return Config{
+		Agents: map[string][]string{
+			"claude": {"claude"},
+			"codex":  {"codex"},
+		},
+		Agent: "claude",
+	}
+}
+
+// Desk is an open desk.
+type Desk struct {
+	Dir     string
+	Config  Config
+	Backend backend.Backend
+	// ID tells this desk's terminals apart from other desks' in hc.
+	ID  string
+	now func() time.Time
+}
+
+// Open loads the desk in dir. A desk without inkwell.json uses the default config.
+func Open(dir string, b backend.Backend) (*Desk, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	cfg := DefaultConfig()
+	data, err := os.ReadFile(filepath.Join(abs, "inkwell.json"))
+	switch {
+	case err == nil:
+		var c Config
+		if err := json.Unmarshal(data, &c); err != nil {
+			return nil, fmt.Errorf("inkwell.json: %w", err)
+		}
+		if len(c.Agents) > 0 {
+			cfg.Agents = c.Agents
+		}
+		if c.Agent != "" {
+			cfg.Agent = c.Agent
+		}
+		cfg.Workdir = c.Workdir
+	case !errors.Is(err, os.ErrNotExist):
+		return nil, err
+	}
+	if _, ok := cfg.Agents[cfg.Agent]; !ok {
+		return nil, fmt.Errorf("inkwell.json: default agent %q is not in agents", cfg.Agent)
+	}
+	for name, argv := range cfg.Agents {
+		if len(argv) == 0 || argv[0] == "" {
+			return nil, fmt.Errorf("inkwell.json: agent %q has no command", name)
+		}
+	}
+	sum := sha256.Sum256([]byte(abs))
+	return &Desk{Dir: abs, Config: cfg, Backend: b, ID: hex.EncodeToString(sum[:])[:8], now: time.Now}, nil
+}
+
+// Init writes a starting inkwell.json and charter into dir, leaving existing files alone.
+func Init(dir string) ([]string, error) {
+	var wrote []string
+	write := func(name string, data []byte) error {
+		path := filepath.Join(dir, name)
+		if _, err := os.Stat(path); err == nil {
+			return nil
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(path, data, 0o644); err != nil {
+			return err
+		}
+		wrote = append(wrote, path)
+		return nil
+	}
+	cfg, _ := json.MarshalIndent(DefaultConfig(), "", "  ")
+	charter := `---
+type: Charter
+title: Charter
+description: Who this project is for, what matters, and what we won't do.
+---
+
+# Charter
+
+Who this is for:
+
+What matters:
+
+What we won't do:
+`
+	return wrote, errors.Join(
+		write("inkwell.json", append(cfg, '\n')),
+		write(filepath.Join("knowledge", "charter.md"), []byte(charter)),
+	)
+}
+
+func (d *Desk) state(name string) string { return filepath.Join(d.Dir, ".inkwell", name) }
+
+func (d *Desk) stamp() string { return d.now().UTC().Format(time.RFC3339) }
+
+func (d *Desk) lock() (func(), error) { return store.Lock(filepath.Join(d.Dir, ".inkwell")) }
+
+// Workdir is where runs start.
+func (d *Desk) Workdir() string {
+	if d.Config.Workdir == "" {
+		return d.Dir
+	}
+	if filepath.IsAbs(d.Config.Workdir) {
+		return d.Config.Workdir
+	}
+	return filepath.Join(d.Dir, d.Config.Workdir)
+}
+
+// Events returns the event log, oldest first.
+func (d *Desk) Events() ([]Event, error) { return store.Read[Event](d.state("events.jsonl")) }
+
+// appendEvent adds an event unless one with the same watcher and key exists. Callers hold the lock.
+func (d *Desk) appendEvent(watcher, key, body string, refs ...string) (Event, bool, error) {
+	events, err := d.Events()
+	if err != nil {
+		return Event{}, false, err
+	}
+	for _, e := range events {
+		if e.Watcher == watcher && e.Key == key {
+			return e, false, nil
+		}
+	}
+	e := Event{ID: fmt.Sprintf("E-%04d", len(events)+1), Watcher: watcher, At: d.stamp(), Key: key, Body: body, Refs: refs}
+	return e, true, store.Append(d.state("events.jsonl"), e)
+}
+
+// Emit records an event from a watcher. A repeated key is ignored, so a source may report the same thing twice.
+func (d *Desk) Emit(watcher, key, body string) (Event, bool, error) {
+	if _, ok := d.watcher(watcher); !ok {
+		return Event{}, false, fmt.Errorf("no watcher %q", watcher)
+	}
+	unlock, err := d.lock()
+	if err != nil {
+		return Event{}, false, err
+	}
+	defer unlock()
+	if key == "" {
+		sum := sha256.Sum256([]byte(body))
+		key = hex.EncodeToString(sum[:12])
+	}
+	return d.appendEvent(watcher, key, body)
+}
+
+// Watchers lists the built-in watchers and the desk's own, each with its scoreboard row.
+func (d *Desk) Watchers() ([]WatcherView, error) {
+	recs, err := store.Read[watcherRecord](d.state("watchers.jsonl"))
+	if err != nil {
+		return nil, err
+	}
+	list := append([]Watcher(nil), builtin...)
+	index := map[string]int{}
+	for i, w := range list {
+		index[w.ID] = i
+	}
+	for _, r := range recs {
+		switch r.Kind {
+		case "defined":
+			if r.Watcher == nil {
+				continue
+			}
+			if i, ok := index[r.Watcher.ID]; ok {
+				if list[i].Kind != KindRequest && list[i].Kind != KindRuns {
+					list[i] = *r.Watcher
+				}
+				continue
+			}
+			index[r.Watcher.ID] = len(list)
+			list = append(list, *r.Watcher)
+		case "status":
+			if i, ok := index[r.ID]; ok && list[i].Kind != KindRequest && list[i].Kind != KindRuns {
+				list[i].Status = r.Status
+			}
+		}
+	}
+	items, err := d.Items()
+	if err != nil {
+		return nil, err
+	}
+	views := make([]WatcherView, len(list))
+	for i, w := range list {
+		views[i].Watcher = w
+	}
+	for _, it := range items {
+		for _, id := range it.Watchers {
+			i, ok := index[id]
+			if !ok {
+				continue
+			}
+			s := &views[i].Score
+			s.Proposals++
+			switch {
+			case it.Status == Rejected:
+				s.Rejected++
+			case it.Accepted:
+				s.Accepted++
+			default:
+				s.Open++
+			}
+		}
+	}
+	return views, nil
+}
+
+func (d *Desk) watcher(id string) (Watcher, bool) {
+	views, err := d.Watchers()
+	if err != nil {
+		return Watcher{}, false
+	}
+	for _, v := range views {
+		if v.ID == id {
+			return v.Watcher, true
+		}
+	}
+	return Watcher{}, false
+}
+
+// Items lists every proposal with its current status, newest first.
+func (d *Desk) Items() ([]Item, error) {
+	recs, err := store.Read[proposalRecord](d.state("proposals.jsonl"))
+	if err != nil {
+		return nil, err
+	}
+	var items []Item
+	index := map[string]int{}
+	for _, r := range recs {
+		switch r.Kind {
+		case "proposed":
+			if r.Proposal != nil {
+				index[r.Proposal.ID] = len(items)
+				items = append(items, Item{Proposal: *r.Proposal, Status: Proposed, Created: r.At, Updated: r.At})
+			}
+		case "status":
+			i, ok := index[r.ID]
+			if !ok {
+				continue
+			}
+			it := &items[i]
+			it.Status, it.Updated = r.Status, r.At
+			if r.Note != "" {
+				it.Note = r.Note
+			}
+			switch r.Status {
+			case Accepted:
+				it.Decided, it.Accepted = true, true
+			case Rejected:
+				it.Decided, it.Accepted = true, false
+			}
+		}
+	}
+	for i, j := 0, len(items)-1; i < j; i, j = i+1, j-1 {
+		items[i], items[j] = items[j], items[i]
+	}
+	return items, nil
+}
+
+// Item returns one proposal by id (P-0003, p3 or 3).
+func (d *Desk) Item(id string) (Item, error) {
+	id = NormalizeID("P", id)
+	items, err := d.Items()
+	if err != nil {
+		return Item{}, err
+	}
+	for _, it := range items {
+		if it.ID == id {
+			return it, nil
+		}
+	}
+	return Item{}, fmt.Errorf("no proposal %s", id)
+}
+
+// NormalizeID turns "3", "p3" or "P-0003" into "P-0003".
+func NormalizeID(prefix, id string) string {
+	id = strings.ToUpper(strings.TrimSpace(id))
+	id = strings.TrimPrefix(id, prefix+"-")
+	id = strings.TrimPrefix(id, prefix)
+	var n int
+	if _, err := fmt.Sscanf(id, "%d", &n); err == nil && fmt.Sprint(n) == strings.TrimLeft(id, "0") {
+		return fmt.Sprintf("%s-%04d", prefix, n)
+	}
+	return prefix + "-" + id
+}
+
+func (d *Desk) setStatus(id, status, note, by string) error {
+	return store.Append(d.state("proposals.jsonl"), proposalRecord{Kind: "status", At: d.stamp(), ID: id, Status: status, Note: note, By: by})
+}
+
+// file records a new proposal and returns it with its id. Callers hold the lock.
+func (d *Desk) file(p Proposal) (Proposal, error) {
+	recs, err := store.Read[proposalRecord](d.state("proposals.jsonl"))
+	if err != nil {
+		return p, err
+	}
+	n := 0
+	for _, r := range recs {
+		if r.Kind == "proposed" {
+			n++
+		}
+	}
+	p.ID = fmt.Sprintf("P-%04d", n+1)
+	return p, store.Append(d.state("proposals.jsonl"), proposalRecord{Kind: "proposed", At: d.stamp(), Proposal: &p})
+}
+
+// Propose files a proposal for the owner to decide. It must cite at least one existing event: no signal, no proposal.
+func (d *Desk) Propose(p Proposal) (Item, error) {
+	if len(p.Events) == 0 {
+		return Item{}, errors.New("a proposal must cite at least one event")
+	}
+	if strings.TrimSpace(p.Title) == "" || strings.TrimSpace(p.Task) == "" {
+		return Item{}, errors.New("a proposal needs a title and a task")
+	}
+	if p.Kind == "" {
+		p.Kind = ProposalWork
+	}
+	if p.Kind != ProposalWork && p.Kind != ProposalWatcher {
+		return Item{}, fmt.Errorf("unknown proposal kind %q", p.Kind)
+	}
+	if p.Agent != "" {
+		if _, ok := d.Config.Agents[p.Agent]; !ok {
+			return Item{}, fmt.Errorf("no agent %q", p.Agent)
+		}
+	}
+	unlock, err := d.lock()
+	if err != nil {
+		return Item{}, err
+	}
+	events, err := d.Events()
+	if err != nil {
+		unlock()
+		return Item{}, err
+	}
+	byID := map[string]Event{}
+	for _, e := range events {
+		byID[e.ID] = e
+	}
+	seen := map[string]bool{}
+	p.Watchers = nil
+	for i, id := range p.Events {
+		id = NormalizeID("E", id)
+		p.Events[i] = id
+		e, ok := byID[id]
+		if !ok {
+			unlock()
+			return Item{}, fmt.Errorf("no event %s", id)
+		}
+		if !seen[e.Watcher] {
+			seen[e.Watcher] = true
+			p.Watchers = append(p.Watchers, e.Watcher)
+		}
+	}
+	p, err = d.file(p)
+	unlock()
+	if err != nil {
+		return Item{}, err
+	}
+	return d.Item(p.ID)
+}
+
+// Request is the request watcher: the owner's own words become an event, the event becomes an accepted proposal,
+// and the proposal goes straight to a run. Agent picks the backend agent; empty means the default.
+func (d *Desk) Request(ctx context.Context, text, agent string) (Item, RunView, error) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return Item{}, RunView{}, errors.New("empty request")
+	}
+	if agent != "" {
+		if _, ok := d.Config.Agents[agent]; !ok {
+			return Item{}, RunView{}, fmt.Errorf("no agent %q", agent)
+		}
+	}
+	unlock, err := d.lock()
+	if err != nil {
+		return Item{}, RunView{}, err
+	}
+	events, err := d.Events()
+	if err != nil {
+		unlock()
+		return Item{}, RunView{}, err
+	}
+	e, _, err := d.appendEvent("request", fmt.Sprintf("request-%d", len(events)+1), text)
+	if err != nil {
+		unlock()
+		return Item{}, RunView{}, err
+	}
+	p, err := d.file(Proposal{Kind: ProposalWork, Events: []string{e.ID}, Watchers: []string{"request"}, Title: Title(text), Task: text, Agent: agent})
+	if err == nil {
+		err = d.setStatus(p.ID, Accepted, "", "request")
+	}
+	unlock()
+	if err != nil {
+		return Item{}, RunView{}, err
+	}
+	it, err := d.Item(p.ID)
+	if err != nil {
+		return Item{}, RunView{}, err
+	}
+	run, err := d.start(ctx, it)
+	if err != nil {
+		return it, RunView{}, err
+	}
+	it, _ = d.Item(p.ID)
+	return it, run, nil
+}
+
+// Decide records the owner's decision. A rejection needs its one line of why; an acceptance starts the run.
+func (d *Desk) Decide(ctx context.Context, id string, accept bool, note string) (Item, *RunView, error) {
+	it, err := d.Item(id)
+	if err != nil {
+		return Item{}, nil, err
+	}
+	if it.Status != Proposed {
+		return it, nil, fmt.Errorf("%s is already %s", it.ID, it.Status)
+	}
+	note = strings.TrimSpace(note)
+	if !accept {
+		if note == "" {
+			return it, nil, errors.New("say why when rejecting: it is how inkwell learns your taste")
+		}
+		if err := d.setStatus(it.ID, Rejected, note, "owner"); err != nil {
+			return it, nil, err
+		}
+		it, err = d.Item(it.ID)
+		return it, nil, err
+	}
+	if err := d.setStatus(it.ID, Accepted, note, "owner"); err != nil {
+		return it, nil, err
+	}
+	it, _ = d.Item(it.ID)
+	if it.Kind == ProposalWatcher {
+		// Watcher proposals change the watcher set; that arrives with the sensing milestone.
+		return it, nil, nil
+	}
+	run, err := d.start(ctx, it)
+	if err != nil {
+		return it, nil, err
+	}
+	it, _ = d.Item(it.ID)
+	return it, &run, nil
+}
+
+// Prompt is what the agent is given for an item. A request is passed through as the owner wrote it.
+func Prompt(it Item) string {
+	if len(it.Watchers) == 1 && it.Watchers[0] == "request" {
+		return it.Task
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s\n\n", it.Title)
+	if it.Why != "" {
+		fmt.Fprintf(&b, "Why: %s\n\n", it.Why)
+	}
+	fmt.Fprintf(&b, "Task: %s\n", it.Task)
+	if it.Check != "" {
+		fmt.Fprintf(&b, "\nHow we will know it worked: %s\n", it.Check)
+	}
+	return b.String()
+}
+
+// Title is the first line of text, cut to about 72 columns.
+func Title(text string) string {
+	line, _, _ := strings.Cut(strings.TrimSpace(text), "\n")
+	line = strings.TrimSpace(line)
+	if utf8.RuneCountInString(line) <= 72 {
+		return line
+	}
+	r := []rune(line)
+	return strings.TrimSpace(string(r[:71])) + "…"
+}
+
+// Runs lists every run with its latest state, newest first.
+func (d *Desk) Runs() ([]RunView, error) {
+	recs, err := store.Read[runRecord](d.state("runs.jsonl"))
+	if err != nil {
+		return nil, err
+	}
+	var runs []RunView
+	index := map[string]int{}
+	for _, r := range recs {
+		switch r.Kind {
+		case "started":
+			if r.Run != nil {
+				index[r.Run.ID] = len(runs)
+				runs = append(runs, RunView{Run: *r.Run, State: RunStarting, Started: r.At, Updated: r.At})
+			}
+		case "state":
+			if i, ok := index[r.ID]; ok {
+				runs[i].State, runs[i].Turn, runs[i].Exit, runs[i].Updated = r.State, r.Turn, r.Exit, r.At
+			}
+		}
+	}
+	for i, j := 0, len(runs)-1; i < j; i, j = i+1, j-1 {
+		runs[i], runs[j] = runs[j], runs[i]
+	}
+	return runs, nil
+}
+
+func (d *Desk) labels() map[string]string { return map[string]string{"inkwell.desk": d.ID} }
+
+// start runs an accepted item on its agent.
+func (d *Desk) start(ctx context.Context, it Item) (RunView, error) {
+	agent := it.Agent
+	if agent == "" {
+		agent = d.Config.Agent
+	}
+	argv, ok := d.Config.Agents[agent]
+	if !ok {
+		return RunView{}, fmt.Errorf("no agent %q", agent)
+	}
+	unlock, err := d.lock()
+	if err != nil {
+		return RunView{}, err
+	}
+	defer unlock()
+	recs, err := store.Read[runRecord](d.state("runs.jsonl"))
+	if err != nil {
+		return RunView{}, err
+	}
+	n := 0
+	for _, r := range recs {
+		if r.Kind == "started" {
+			n++
+		}
+	}
+	id := fmt.Sprintf("R-%04d", n+1)
+	name := fmt.Sprintf("ink-%s-r%04d", d.ID[:6], n+1)
+	labels := d.labels()
+	labels["inkwell.run"] = id
+	labels["inkwell.proposal"] = it.ID
+	full := append(append([]string(nil), argv...), Prompt(it))
+	t, err := d.Backend.Start(ctx, backend.Spec{Name: name, Workdir: d.Workdir(), Argv: full, Labels: labels})
+	if err != nil {
+		_, _, _ = d.appendEvent("runs", it.ID+":start-failed", fmt.Sprintf("%s could not start on %s: %v", it.ID, agent, err))
+		_ = d.setStatus(it.ID, Failed, err.Error(), "inkwell")
+		return RunView{}, err
+	}
+	run := Run{ID: id, Proposal: it.ID, Agent: agent, Terminal: t.Address, Name: name, Workdir: d.Workdir()}
+	if err := store.Append(d.state("runs.jsonl"), runRecord{Kind: "started", At: d.stamp(), Run: &run}); err != nil {
+		return RunView{}, err
+	}
+	_, _, _ = d.appendEvent("runs", id+":started", fmt.Sprintf("%s started %s on %s in %s", id, it.ID, agent, t.Address))
+	if err := d.setStatus(it.ID, Running, "", "inkwell"); err != nil {
+		return RunView{}, err
+	}
+	return RunView{Run: run, State: RunStarting, Started: d.stamp(), Updated: d.stamp()}, nil
+}
+
+// RunState maps what hc reports to a run state.
+func RunState(t backend.Terminal) string {
+	if t.State == "finished" {
+		if t.ExitCode != nil && *t.ExitCode == 0 {
+			return RunExited
+		}
+		return RunFailed
+	}
+	switch t.Status {
+	case "working":
+		return RunWorking
+	case "blocked":
+		return RunBlocked
+	case "error":
+		return RunError
+	case "done", "idle":
+		if t.Turn > 0 {
+			return RunDone
+		}
+		return RunStarting
+	case "":
+		return RunWorking
+	}
+	return RunWorking
+}
+
+func proposalStatus(run string) string {
+	switch run {
+	case RunDone, RunExited:
+		return Done
+	case RunFailed, RunError, RunGone:
+		return Failed
+	}
+	return Running
+}
+
+// Sync asks the backend how every run is doing and records what changed, as run states, as events on the runs
+// watcher and as proposal statuses. It reports whether anything changed.
+//
+// The lock is taken before asking the backend: start holds it from launching a terminal until the run is recorded, so
+// a list taken earlier can't make a brand-new run look gone.
+func (d *Desk) Sync(ctx context.Context) (bool, error) {
+	unlock, err := d.lock()
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	terms, err := d.Backend.List(ctx, d.labels())
+	if err != nil {
+		return false, err
+	}
+	byAddr := map[string]backend.Terminal{}
+	for _, t := range terms {
+		byAddr[t.Address] = t
+	}
+	runs, err := d.Runs()
+	if err != nil {
+		return false, err
+	}
+	items, err := d.Items()
+	if err != nil {
+		return false, err
+	}
+	status := map[string]string{}
+	for _, it := range items {
+		status[it.ID] = it.Status
+	}
+	changed := false
+	for _, r := range runs {
+		t, ok := byAddr[r.Terminal]
+		state, turn, exit := RunGone, r.Turn, r.Exit
+		if ok {
+			state, turn, exit = RunState(t), t.Turn, t.ExitCode
+		}
+		if state == r.State && turn == r.Turn && equalExit(exit, r.Exit) {
+			continue
+		}
+		changed = true
+		if err := store.Append(d.state("runs.jsonl"), runRecord{Kind: "state", At: d.stamp(), ID: r.ID, State: state, Turn: turn, Exit: exit}); err != nil {
+			return changed, err
+		}
+		body := fmt.Sprintf("%s (%s, %s) %s", r.ID, r.Proposal, r.Agent, state)
+		if turn > 0 {
+			body += fmt.Sprintf(", turn %d", turn)
+		}
+		if exit != nil {
+			body += fmt.Sprintf(", exit %d", *exit)
+		}
+		if _, _, err := d.appendEvent("runs", fmt.Sprintf("%s:%s:%d", r.ID, state, turn), body); err != nil {
+			return changed, err
+		}
+		if want := proposalStatus(state); status[r.Proposal] != want && status[r.Proposal] != Rejected {
+			if err := d.setStatus(r.Proposal, want, "", "inkwell"); err != nil {
+				return changed, err
+			}
+			status[r.Proposal] = want
+		}
+	}
+	return changed, nil
+}
+
+func equalExit(a, b *int) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}

@@ -1,0 +1,152 @@
+package desk
+
+// Event is one observation from one watcher.
+type Event struct {
+	ID      string   `json:"id"`
+	Watcher string   `json:"watcher"`
+	At      string   `json:"at"`
+	Key     string   `json:"key"`
+	Body    string   `json:"body"`
+	Refs    []string `json:"refs,omitempty"`
+}
+
+// Watcher kinds. request and runs are built in; the others come with the sensing milestone.
+const (
+	KindRequest = "request"
+	KindRuns    = "runs"
+	KindPoll    = "poll"
+	KindStream  = "stream"
+	KindIngest  = "ingest"
+)
+
+// Watcher keeps looking at one part of the world and reports events.
+type Watcher struct {
+	ID      string            `json:"id"`
+	Kind    string            `json:"kind"`
+	Spec    map[string]string `json:"spec,omitempty"`
+	Purpose string            `json:"purpose"`
+	By      string            `json:"by"`
+	Status  string            `json:"status"`
+}
+
+// builtin are the watchers every desk has. They cannot be retired.
+var builtin = []Watcher{
+	{ID: "request", Kind: KindRequest, Purpose: "The owner's own requests: accepted at 100%, straight to a run.", By: "inkwell", Status: "active"},
+	{ID: "runs", Kind: KindRuns, Purpose: "Every agent run's progress and result, so inkwell sees its own work.", By: "inkwell", Status: "active"},
+}
+
+type watcherRecord struct {
+	Kind    string   `json:"kind"` // "defined" or "status"
+	At      string   `json:"at"`
+	Watcher *Watcher `json:"watcher,omitempty"`
+	ID      string   `json:"id,omitempty"`
+	Status  string   `json:"status,omitempty"`
+}
+
+// Proposal kinds.
+const (
+	ProposalWork    = "work"
+	ProposalWatcher = "watcher"
+)
+
+// Proposal statuses.
+const (
+	Proposed = "proposed"
+	Accepted = "accepted"
+	Rejected = "rejected"
+	Running  = "running"
+	Done     = "done"
+	Failed   = "failed"
+)
+
+// Proposal is a piece of work the owner can decide on at a glance and an agent can start on.
+type Proposal struct {
+	ID       string   `json:"id"`
+	Kind     string   `json:"kind"`
+	Events   []string `json:"events"`
+	Watchers []string `json:"watchers"`
+	Title    string   `json:"title"`
+	Why      string   `json:"why,omitempty"`
+	Task     string   `json:"task"`
+	Check    string   `json:"check,omitempty"`
+	// Agent names the backend agent to run it on; empty means the desk default.
+	Agent string `json:"agent,omitempty"`
+}
+
+type proposalRecord struct {
+	Kind     string    `json:"kind"` // "proposed" or "status"
+	At       string    `json:"at"`
+	Proposal *Proposal `json:"proposal,omitempty"`
+	ID       string    `json:"id,omitempty"`
+	Status   string    `json:"status,omitempty"`
+	Note     string    `json:"note,omitempty"`
+	By       string    `json:"by,omitempty"`
+}
+
+// Item is a proposal with where it stands now.
+type Item struct {
+	Proposal
+	Status  string
+	Note    string
+	Created string
+	Updated string
+	// Decided is true once the owner (or the request watcher) accepted or rejected it.
+	Decided  bool
+	Accepted bool
+}
+
+// Run is one agent working on one proposal in one terminal.
+type Run struct {
+	ID       string `json:"id"`
+	Proposal string `json:"proposal"`
+	Agent    string `json:"agent"`
+	Terminal string `json:"terminal"`
+	Name     string `json:"name"`
+	Workdir  string `json:"workdir"`
+}
+
+type runRecord struct {
+	Kind  string `json:"kind"` // "started" or "state"
+	At    string `json:"at"`
+	Run   *Run   `json:"run,omitempty"`
+	ID    string `json:"id,omitempty"`
+	State string `json:"state,omitempty"`
+	Turn  int    `json:"turn,omitempty"`
+	Exit  *int   `json:"exit,omitempty"`
+}
+
+// Run states, from what hc reports.
+const (
+	RunStarting = "starting"
+	RunWorking  = "working"
+	RunBlocked  = "blocked"
+	RunDone     = "done"
+	RunError    = "error"
+	RunExited   = "exited"
+	RunFailed   = "failed"
+	RunGone     = "gone"
+)
+
+// RunView is a run with its latest state.
+type RunView struct {
+	Run
+	State   string
+	Turn    int
+	Exit    *int
+	Started string
+	Updated string
+}
+
+// Score is one watcher's record with the owner.
+type Score struct {
+	Proposals int
+	Accepted  int
+	Rejected  int
+	Open      int
+}
+
+// WatcherView is a watcher with its scoreboard row.
+type WatcherView struct {
+	Watcher
+	Score Score
+}

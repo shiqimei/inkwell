@@ -162,25 +162,39 @@ enforces it instead:
 
 Accepted work runs on an agent backend. inkwell does not write code itself.
 
+Runs go through [herdr-core](https://github.com/herdrdev/herdr-core) (`hc`): each run is an agent CLI (Claude Code,
+Codex, ...) in a terminal that hc keeps alive. That buys three things inkwell would otherwise have to build:
+
+- **Runs outlive inkwell.** Closing the TUI does not stop the work; the next start picks the runs up by label.
+- **Agent state for free.** hc reads each agent's own status (`working`, `blocked`, `done`, `error`) and turn count,
+  so inkwell knows a run is waiting on a permission prompt without parsing its screen.
+- **The owner can take over.** `inkwell attach` (or Enter in the TUI) puts the owner's terminal on the run; `ctrl+\`
+  comes back. A run blocked on a question is answered there.
+
 ```go
 type Backend interface {
-	Name() string                                   // "claude", "codex", ...
-	Start(ctx context.Context, spec RunSpec) (Run, error)
-}
-
-type RunSpec struct {
-	Workdir   string   // the project checkout, or a fresh worktree
-	Prompt    string   // proposal + relevant knowledge + the check to satisfy
-	ReadOnly  bool     // true for inkwell's own thinking passes
+	Start(ctx context.Context, s Spec) (Terminal, error)                  // hc run --bg --label inkwell.desk=...
+	List(ctx context.Context, labels map[string]string) ([]Terminal, error) // hc ls --all --label ...
+	Screen(ctx context.Context, address string, lines int) (string, error)  // hc read
+	Attach(address string) error                                          // hc attach
 }
 ```
 
-Adapters wrap each CLI's non-interactive mode (`claude -p`, `codex exec`, ...). A run's start, output, result and exit
-go to the `runs` watcher, so the result of every run comes back as events and the loop closes.
+An agent is a command in `inkwell.json`; the task is appended as its last argument:
 
-inkwell's own thinking (triage and watcher review) runs on the same backends, read-only. inkwell has no model client
-of its own and no long-lived transcript: **state lives in files** (events, ledger, knowledge), and each pass starts
-from them. That is what makes the agent continuous across sessions without depending on any one model or server.
+```json
+{"agents": {"claude": ["claude"], "codex": ["codex"]}, "agent": "claude"}
+```
+
+Every run carries the labels `inkwell.desk`, `inkwell.run` and `inkwell.proposal`. Syncing lists the desk's
+terminals, maps hc's report to a run state, and records each change three ways: a run state, an event on the `runs`
+watcher, and the proposal's status (`running`, `done`, `failed`). So the result of every run comes back as events and
+the loop closes.
+
+inkwell's own thinking (triage and watcher review, from milestone 2) runs on the same backends, read-only. inkwell
+has no model client of its own and no long-lived transcript: **state lives in files** (events, ledger, knowledge),
+and each pass starts from them. That is what makes the agent continuous across sessions without depending on any one
+model or server.
 
 ### The request watcher
 
@@ -230,35 +244,36 @@ watchers ─▶ event log ─▶ triage pass ─▶ proposals ─▶ owner ─�
 ## Layout
 
 ```
-cmd/inkwell/          CLI and daemon
-internal/watcher/     kinds, supervisor, scoreboard
-internal/event/       event log, dedup
-internal/proposal/    ledger, parsing, ranking, budget
-internal/knowledge/   OKF bundle: validate, write, index, recall, owner-edit detection
-internal/pass/        triage and review passes (prompts in, sections out)
-internal/backend/     Backend interface; claude, codex adapters
-internal/run/         run manager, logs, results to the runs watcher
-internal/server/      HTTP: ingest, requests, decisions
+cmd/inkwell/          CLI; no command opens the TUI
+internal/tui/         the TUI: raw mode through stty, key parser, views, attach
+internal/desk/        watchers, events, proposals, decisions, runs, sync (one package until it needs splitting)
+internal/backend/     Backend interface and the hc implementation
+internal/store/       append-only JSONL and the desk lock
 ```
 
-A project directory holds `inkwell.json` (backends, budget), `knowledge/`, and `.inkwell/` (`watchers.jsonl`,
-`events.jsonl`, `proposals.jsonl`, `runs/`).
+Later milestones add `internal/knowledge/` (OKF bundle) and `internal/pass/` (triage and review passes).
+
+A project directory holds `inkwell.json` (agents, default agent, workdir), `knowledge/`, and `.inkwell/`
+(`events.jsonl`, `proposals.jsonl`, `runs.jsonl`, `watchers.jsonl`, `lock`).
 
 ```
-inkwell init                       set up a project
-inkwell serve                      run watchers, passes and runs
-inkwell request "<text>"           the request watcher
+inkwell                            the TUI: type a request, watch runs, decide, attach
+inkwell init [dir]                 write inkwell.json and knowledge/charter.md
+inkwell request [-agent a] <text>  the request watcher: runs now
 inkwell list | show <id>           proposals
+inkwell propose -event E-1 -title T -task T [-why W] [-check C]
 inkwell accept <id> [note]
 inkwell reject <id> <reason>
+inkwell runs | attach <run>
 inkwell watchers                   watchers with their scoreboard
-inkwell emit <watcher> <json>      send an event (for probes and scripts)
-inkwell runs | logs <run>
+inkwell events
+inkwell emit [-key K] <watcher> <text>
 ```
 
 ## Milestones
 
-1. **Runner.** Event log, request watcher, `runs` watcher, Claude Code and Codex backends. Useful on its own.
+1. **Runner and TUI.** Event log, request watcher, `runs` watcher, hc backend for Claude Code and Codex, the TUI.
+   Useful on its own. (Done.)
 2. **Sensing.** `poll`, `stream` and `ingest` watchers; triage pass; proposals and decisions.
 3. **Knowledge.** Harness-level OKF: validated writes, pushed recall, rejection digestion, owner-edit detection.
 4. **Watchers by the agent.** Scoreboard, review pass, `watcher` proposals.
@@ -268,6 +283,7 @@ inkwell runs | logs <run>
 
 - inkwell does not edit code; backends do.
 - It does not ship a model client or tune for one inference server.
+- It does not schedule terminals itself; hc does.
 - It does not replace a queue UI. Fennec or an issue tracker can show proposals and take decisions.
 
 The earlier local-model-first version is on the `archive/local-llm-first` branch.
